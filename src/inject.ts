@@ -962,7 +962,7 @@ function helpPayload(): any {
   return {
     name: BOT_NAME,
     version: BOT_VERSION,
-    backend: 'Linux QQ (Electron) 主进程注入 + ntApi',
+    backend: 'Windows QQ NT 附加注入 + ntApi',
     transport: 'HTTP/WS  127.0.0.1:8899',
     self_id: ob.selfId || 0,
     nickname: ob.nickname || '',
@@ -990,7 +990,7 @@ ob.on('get_version_info', async () => ({
   app_version: BOT_VERSION,
   protocol_version: '11',
   platform: process.platform,
-  backend: 'Linux QQ Electron 主进程注入 + ntApi',
+  backend: 'Windows QQ NT 附加注入 + ntApi',
 }));
 // 系统状态：操作系统 / 内存占用 / 运行时长，供状态指令与面板统计用
 // 系统名精简：只留 Windows 11 / 10 主版本，去掉 IoT / LTSC / 架构后缀
