@@ -1,5 +1,4 @@
-// LuminaBot WebUI 本地控制服务（Node 标准库，零运行时第三方依赖）
-// 职责：枚举 QQ 主进程 / 启动 QQ / 注入 DLL / 读取日志 / 代理桥 8899；托管前端构建产物。
+// LuminaBot 本地控制服务：进程管理、注入、日志、桥代理和静态资源。仅使用 Node 标准库。
 'use strict';
 
 const http = require('http');
@@ -16,10 +15,11 @@ const APP_DIST = path.join(__dirname, '..', 'app', 'dist');
 const PORT = Number(process.env.WEBUI_PORT || 8898);
 const BRIDGE = process.env.BRIDGE_URL || 'http://127.0.0.1:8899';
 
-// QQ.exe 路径由 resolveQqExe() 自动探测（运行中进程主模块 / 常见安装目录 / 注册表卸载项），不写死安装位置。
+// QQ.exe 路径由 resolveQqExe() 探测，不写死安装目录。
 const INJECTOR = path.join(OUT, 'Injector.exe');
 const BOOT_INJECTOR = path.join(OUT, 'BootInjector.exe');
 const BRIDGE_DLL = path.join(OUT, 'isolateprobe.dll');
+const UIN_PROBE = path.join(OUT, 'uinprobe.exe');
 const POWERSHELL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
@@ -40,7 +40,7 @@ const MIME = {
 };
 
 // ---------- 进程枚举 ----------
-// PowerShell 冷启动约 1.2s，枚举结果 TTL 内复用，防止刷新/轮询重复起子进程阻塞事件循环。
+// 枚举结果按 TTL 缓存，避免轮询时重复启动 PowerShell。
 const PROC_CACHE_TTL = 3000;
 let procCache = { at: 0, data: [] };
 function invalidateProcCache() { procCache.at = 0; procCache.data = []; }
@@ -208,6 +208,8 @@ function readNodeConfig(uin) {
       const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
       if (j && typeof j === 'object') Object.assign(out, j);
     }
+    // 丢弃已废弃的历史配置字段，下次保存时重写为当前结构。
+    delete out.compatMode;
   } catch { /* ignore */ }
   return out;
 }
@@ -232,7 +234,34 @@ function writeNodeConfig(uin, cfg) {
   fs.writeFileSync(path.join(CONFIG_DIR, String(uin) + '.json'), JSON.stringify(cfg, null, 2));
 }
 
-function bridgeRequest(action, params, pid) {
+// ---------- 未注入进程的外部取号兜底（D1：句柄枚举探针，只读不写） ----------
+// 探针输出 [{pid,uin}]；后端带短 TTL 缓存，避免每次刷新都跑枚举。
+let probeCache = { at: 0, data: {} };
+const PROBE_TTL = 5000;
+function probeUins() {
+  const now = Date.now();
+  if (now - probeCache.at < PROBE_TTL) return probeCache.data;
+  const map = {};
+  try {
+    if (fs.existsSync(UIN_PROBE)) {
+      const out = execFileSync(UIN_PROBE, [], {
+        encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 3000,
+      });
+      const arr = JSON.parse(out || '[]');
+      if (Array.isArray(arr)) {
+        for (const it of arr) {
+          const pid = Number(it.pid);
+          const uin = String(it.uin || '').trim();
+          if (pid > 0 && /^\d{5,11}$/.test(uin)) map[pid] = uin;
+        }
+      }
+    }
+  } catch { /* 探针缺失/超时/解析失败：返回空映射，不阻塞节点列表 */ }
+  probeCache = { at: now, data: map };
+  return map;
+}
+
+function bridgeRequest(action, params, pid, timeoutMs) {
   return new Promise((resolve) => {
     // 桥的 HTTP 服务只对 get_status 提供 GET；其余 action（含 get_login_info / whoami）走 POST 动作分发
     const isGet = action === 'get_status';
@@ -240,10 +269,12 @@ function bridgeRequest(action, params, pid) {
     const url = new URL(BRIDGE);
     url.port = String(port || Number(process.env.BRIDGE_PORT || 8899));
     const body = JSON.stringify({ action, params: params || {}, echo: 'webui' });
+    // 调试台允许慢 RPC（成员列表/历史消息等）等到 30s；常规状态轮询仍用 1.5s 快速失败。
+    const reqTimeout = Math.min(30000, Math.max(1500, Number(timeoutMs) || 1500));
     const req = http.request(
       { hostname: url.hostname, port: Number(url.port), path: isGet ? '/' + action : '/', method: isGet ? 'GET' : 'POST',
         headers: isGet ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        timeout: 1500 },
+        timeout: reqTimeout },
       (res) => {
         let data = '';
         res.setEncoding('utf8');
@@ -263,6 +294,7 @@ function bridgeRequest(action, params, pid) {
 async function buildNodes() {
   const procs = listQqProcesses();
   const ports = alivePortFiles();
+  const probe = probeUins(); // 未注入/桥未回填时的外部取号兜底（D1）
   const rows = await Promise.all(procs.map(async (p) => {
     const pf = ports[p.pid];
     let status = null;
@@ -288,7 +320,7 @@ async function buildNodes() {
     const selfId = Number(lg.user_id || st.self_id || 0);
     const nickname = String(lg.nickname || '');
     const online = reachable === true && !!st.online && selfId > 0;
-    const uin = selfId > 0 ? String(selfId) : p.uin || '';
+    const uin = selfId > 0 ? String(selfId) : p.uin || probe[p.pid] || '';
     return {
       pid: p.pid,
       uin,
@@ -505,9 +537,8 @@ function buildZip(entries) {
   return Buffer.concat([localBuf, centralBuf, eocd]);
 }
 
-// ---------- WebSocket 实时事件中转（零依赖手写帧）----------
-// 路线 A：本服务作为正向 WS 客户端连桥，订阅 broadcast 事件；再在 8898 起同源 WS 端点转发给浏览器。
-// 桥侧零改动；浏览器只连自己同源的 8898，不感知桥端口与多开顺延。
+// ---------- WebSocket 事件中转 ----------
+// 后端连接桥 WS，再通过同源端点转发给浏览器，避免前端感知多实例端口。
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const WS_EVENT_BUFFER = 200;   // 后端保留最近事件，供新打开页面补发
 const WS_REPLAY = 50;          // 新浏览器连接时补发的最近事件条数
@@ -751,8 +782,9 @@ const server = http.createServer(async (req, res) => {
       if (!qqExe) return sendJson(res, { ok: false, error: '未找到 QQ.exe（可设置环境变量 QQ_EXE_PATH 指定安装路径）' }, 500);
       const body = await readBody(req);
       const mode = body && body.mode === 'headless' ? 'headless' : 'headed';
-      // 登录方式预选：qr 出码 / quick 本机凭证自动续接 / password 自动提交账号密码；仅无头弹窗选择，有头回退默认 quick
-      const method = ['qr', 'quick', 'password'].includes(body && body.loginMethod) ? body.loginMethod : 'quick';
+      const allowedMethods = ['qr', 'quick', 'password'];
+      const fallbackMethod = mode === 'headless' ? 'qr' : 'quick';
+      const method = allowedMethods.includes(body && body.loginMethod) ? body.loginMethod : fallbackMethod;
       // 覆写全局启动模式 + 登录方式标记：桥启动早期读取，决定无头隐藏策略与自动登录路径
       try {
         fs.mkdirSync(path.dirname(LAUNCH_MODE_FILE), { recursive: true });
@@ -851,30 +883,42 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       let cfg;
       try {
-        cfg = sanitizeConfig(body);
+        // 局部更新：未提交字段沿用磁盘配置
+        cfg = sanitizeConfig({ ...readNodeConfig(uin), ...body });
       } catch (e) {
         return sendJson(res, { ok: false, error: e.message }, 400);
       }
       writeNodeConfig(uin, cfg);
-      // 找到该账号对应的活跃桥并热应用；桥离线时配置落盘，下次注入启动时读取
+      // 在线桥立即应用；离线时仅落盘，下次注入读取
       let appliedPid = 0;
+      let applyResult = null;
       const ports = alivePortFiles();
       for (const pidStr of Object.keys(ports)) {
         const pid = Number(pidStr);
         const login = await bridgeRequest('get_login_info', {}, pid);
         const sid = Number(login?.data?.user_id || 0);
         if (sid === Number(uin)) {
-          await bridgeRequest('apply_config', cfg, pid);
+          applyResult = await bridgeRequest('apply_config', { ...cfg }, pid, 8000);
           appliedPid = pid;
           break;
         }
       }
-      return sendJson(res, { ok: true, config: cfg, appliedPid });
+      return sendJson(res, {
+        ok: true,
+        config: cfg,
+        appliedPid,
+        applyResult,
+      });
     }
 
     if (p === '/api/bridge' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = await bridgeRequest(body.action, body.params, Number(body.pid) || 0);
+      const result = await bridgeRequest(
+        body.action,
+        body.params,
+        Number(body.pid) || 0,
+        Number(body.timeoutMs) || 0,
+      );
       return sendJson(res, result);
     }
 
@@ -886,10 +930,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// ---------- 进程生命周期：控制台退出时处理已注入的桥 ----------
-// 默认行为：node(server.js) 退出（关闭 cmd 窗口 / Ctrl+C）时，向每个仍存活的注入 QQ 写 eject 标记；
-// DLL worker 轮询到标记后恢复 hook 并自行 FreeLibraryAndExitThread 卸载，实现“关闭 + 从 QQ 分离”。
-// 置环境变量 EJECT_ON_EXIT=0（或 false / no）则保留桥在 QQ 进程内继续后台运行。
+// ---------- 退出时卸载桥 ----------
+// EJECT_ON_EXIT=0/false/no 时保留 QQ 内的桥继续运行。
 const EJECT_ON_EXIT = !/^(0|false|no)$/i.test(process.env.EJECT_ON_EXIT || '1');
 function ejectOnExit() {
   if (!EJECT_ON_EXIT) return;
