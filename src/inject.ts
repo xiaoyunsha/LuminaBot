@@ -4,7 +4,7 @@ import fs = require('fs');
 import path = require('path');
 import crypto = require('crypto');
 import os = require('os');
-import { OneBotServer } from './onebot';
+import { OneBotServer } from './lumina/server';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFn = (...args: any[]) => any;
@@ -14,7 +14,7 @@ const injectBootAt = Date.now();
 
 // 项目名与版本号，#LB 卡片/版本接口/帮助文本统一取这里
 const BOT_NAME = 'LuminaBot';
-const BOT_VERSION = '0.0.1-beta';
+const BOT_VERSION = '0.0.2-beta';
 
 const G: any = globalThis;
 
@@ -103,7 +103,7 @@ const TRAY_FLAG = path.join(STATE, 'tray-block.flag');
 const LAUNCH_MODE_FILE = path.join(STATE, 'launch-mode.json');
 interface LaunchPref { mode: 'headless' | 'headed'; loginMethod: 'qr' | 'quick' | 'password'; uin: string; password: string }
 function readLaunchPref(): LaunchPref {
-  const pref: LaunchPref = { mode: 'headed', loginMethod: 'quick', uin: '', password: '' };
+  const pref: LaunchPref = { mode: 'headed', loginMethod: 'qr', uin: '', password: '' };
   try {
     if (fs.existsSync(LAUNCH_MODE_FILE)) {
       const j = JSON.parse(fs.readFileSync(LAUNCH_MODE_FILE, 'utf8'));
@@ -261,6 +261,170 @@ function cacheMessage(ev: any, m: any): void {
   }
 }
 
+// ---------- 媒体本地缓存：uuid / msgId:elemId -> 本地路径与尺寸，入站段回填兜底 ----------
+interface MediaCacheEntry {
+  uuid: string;
+  msgId: string;
+  elemId: string;
+  peerUid: string;
+  chatType: number;
+  path: string;
+  thumbPath: string;
+  md5: string;
+  width: number;
+  height: number;
+  size: number;
+  fileName: string;
+  updatedAt: number;
+}
+const mediaCache = new Map<string, MediaCacheEntry>();
+const mediaMsgElem = new Map<string, string>(); // msgId:elemId -> uuid
+const MEDIA_CACHE_MAX = 800;
+
+function mediaKey(msgId: any, elemId: any): string {
+  return String(msgId || '') + ':' + String(elemId || '');
+}
+
+function rememberMedia(patch: Partial<MediaCacheEntry> & { uuid?: string; msgId?: any; elemId?: string }): void {
+  try {
+    const uuid = String(patch.uuid || '');
+    const key = mediaKey(patch.msgId, patch.elemId);
+    let entry: MediaCacheEntry | undefined;
+    if (uuid && mediaCache.has(uuid)) entry = mediaCache.get(uuid);
+    else if (key !== ':' && mediaMsgElem.has(key)) entry = mediaCache.get(mediaMsgElem.get(key)!);
+    if (!entry) {
+      entry = {
+        uuid, msgId: String(patch.msgId || ''), elemId: String(patch.elemId || ''),
+        peerUid: '', chatType: 0, path: '', thumbPath: '', md5: '',
+        width: 0, height: 0, size: 0, fileName: '', updatedAt: Date.now(),
+      };
+    }
+    if (uuid) entry.uuid = uuid;
+    if (patch.msgId != null) entry.msgId = String(patch.msgId);
+    if (patch.elemId != null) entry.elemId = String(patch.elemId);
+    if (patch.peerUid != null) entry.peerUid = String(patch.peerUid);
+    if (patch.chatType != null) entry.chatType = Number(patch.chatType) || 0;
+    if (patch.path) entry.path = String(patch.path);
+    if (patch.thumbPath) entry.thumbPath = String(patch.thumbPath);
+    if (patch.md5) entry.md5 = String(patch.md5);
+    if (patch.width != null) entry.width = Number(patch.width) || 0;
+    if (patch.height != null) entry.height = Number(patch.height) || 0;
+    if (patch.size != null) entry.size = Number(patch.size) || 0;
+    if (patch.fileName) entry.fileName = String(patch.fileName);
+    entry.updatedAt = Date.now();
+    if (uuid) {
+      mediaCache.set(uuid, entry);
+      mediaMsgElem.set(mediaKey(entry.msgId, entry.elemId), uuid);
+    }
+    while (mediaCache.size > MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value!);
+  } catch {
+    /* ignore */
+  }
+}
+
+function lookupMedia(uuid: any, msgId: any, elemId: any): MediaCacheEntry | null {
+  const u = String(uuid || '');
+  if (u && mediaCache.has(u)) return mediaCache.get(u)!;
+  const key = mediaKey(msgId, elemId);
+  if (key !== ':' && mediaMsgElem.has(key)) return mediaCache.get(mediaMsgElem.get(key)!) || null;
+  return null;
+}
+
+// thumbPath 运行时可能是字符串路径，也可能是 {path/url} 对象；统一抽路径
+function mediaPathOf(v: any): string {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object') return String(v.path || v.localPath || v.filePath || v.url || '');
+  return '';
+}
+
+// 本地文件是否真实落盘；注入实例里 fs 调用需容错，路径不存在/无权限都按未下载处理
+function fileExists(p: string): boolean {
+  if (!p) return false;
+  try { return fs.existsSync(p); } catch { return false; }
+}
+
+// 下载完成事件：原图/原文件落 path，缩略图落 thumbPath；消息到达时还没下完的，后续用此缓存回填
+function handleRichMediaComplete(payload: any): void {
+  try {
+    const info: any = (payload && payload.notifyInfo) || payload || {};
+    const cf: any = info.commonFileInfo || {};
+    const downType = Number(info.fileDownType != null ? info.fileDownType : 0);
+    const filePath = String(info.filePath || cf.filePath || '');
+    const patch: Partial<MediaCacheEntry> & { uuid?: string; msgId?: any; elemId?: string } = {
+      uuid: String(cf.uuid || info.fileId || ''),
+      msgId: cf.msgId || info.msgId || '',
+      elemId: cf.elemId || info.msgElementId || '',
+      peerUid: cf.peerUid || '',
+      chatType: cf.chatType != null ? Number(cf.chatType) : 0,
+      md5: cf.md5 || info.md5 || '',
+      fileName: cf.fileName || info.fileName || '',
+      size: Number(cf.fileSize || info.totalSize || 0),
+      width: Number(cf.fileWidth || info.fileWidth || 0),
+      height: Number(cf.fileHeight || info.fileHeight || 0),
+    };
+    if (downType === 2) patch.thumbPath = filePath;
+    else patch.path = filePath;
+    rememberMedia(patch);
+  } catch (e: any) {
+    w('msgdbg.log', 'richMediaComplete err ' + (e && e.message));
+  }
+}
+
+// 入站图片段：优先取元素自带本地路径/尺寸，缓存兜底；不拼公网 URL
+function picSegment(pe: any, m?: any): any {
+  const uuid = String(pe.fileUuid || '');
+  const cached = lookupMedia(uuid, m && m.msgId, '');
+  const path = String(pe.sourcePath || cached?.path || '');
+  const thumb = mediaPathOf(pe.thumbPath) || cached?.thumbPath || '';
+  return {
+    type: 'image',
+    data: {
+      file: uuid || pe.fileName || '',
+      url: pe.originImageUrl || '',
+      file_uuid: uuid,
+      md5: pe.md5HexStr || cached?.md5 || '',
+      sub_type: pe.picSubType != null ? Number(pe.picSubType) : undefined,
+      name: pe.fileName || '',
+      path,
+      thumb_path: thumb,
+      width: Number(pe.picWidth) || cached?.width || 0,
+      height: Number(pe.picHeight) || cached?.height || 0,
+      size: Number(pe.fileSize) || cached?.size || 0,
+      transfer_status: Number(pe.transferStatus) || 0,
+      downloaded: fileExists(path),
+    },
+  };
+}
+
+function recordSegment(pt: any): any {
+  const uuid = String(pt.fileUuid || '');
+  return {
+    type: 'record',
+    data: {
+      file: uuid, file_uuid: uuid, name: pt.fileName || '',
+      path: mediaPathOf(pt.sourcePath || pt.filePath) || '',
+      size: Number(pt.fileSize) || 0,
+      transfer_status: Number(pt.transferStatus) || 0,
+    },
+  };
+}
+
+function videoSegment(ve: any): any {
+  const uuid = String(ve.fileUuid || '');
+  return {
+    type: 'video',
+    data: {
+      file: uuid, file_uuid: uuid, name: ve.fileName || '',
+      path: ve.filePath || '', md5: ve.videoMd5 || '',
+      size: Number(ve.fileSize) || 0,
+      width: Number(ve.thumbWidth) || 0, height: Number(ve.thumbHeight) || 0,
+      thumb_path: mediaPathOf(ve.thumbPath) || '',
+      transfer_status: Number(ve.transferStatus) || 0,
+    },
+  };
+}
+
 // ---------- 深拷贝序列化：带上非枚举字段 ----------
 function deep(v: any, depth = 0, seen: WeakSet<object> = new WeakSet(), max = 3): any {
   if (v === null || v === undefined) return v;
@@ -373,8 +537,10 @@ const launchPref = readLaunchPref();
 ob.applyConfig({ headless: launchPref.mode === 'headless' });
 w('boot.log', 'launch mode=' + launchPref.mode + ' loginMethod=' + launchPref.loginMethod + (launchPref.uin ? ' uin=' + launchPref.uin : ''));
 
-// ---------- 节点配置（按 QQ 号持久化到 /tmp/qqonebot/nodes/<uin>.json，身份解析后读取并热应用） ----------
-const NODE_CONFIG_DIR = '/tmp/qqonebot/nodes';
+// ---------- 节点配置（按 QQ 号持久化到 C:\tmp\qqonebot\nodes\<uin>.json，身份解析后读取并热应用） ----------
+const NODE_CONFIG_DIR = process.platform === 'win32'
+  ? path.join(process.env.SystemDrive || 'C:', 'tmp', 'qqonebot', 'nodes')
+  : '/tmp/qqonebot/nodes';
 const NODE_CONFIG_DEFAULTS: any = {
   reverseEnabled: true,
   reverseWsUrl: process.env.OB_REVERSE_WS || 'ws://127.0.0.1:6199/ws',
@@ -395,6 +561,13 @@ function readNodeConfigFile(uin: number | string): any {
 }
 function applyPersistedNodeConfig(): void {
   if (!ob || !ob.selfId) return;
+  const configFile = path.join(NODE_CONFIG_DIR, String(ob.selfId) + '.json');
+  let configMtime = 'missing';
+  try {
+    if (fs.existsSync(configFile)) configMtime = fs.statSync(configFile).mtime.toISOString();
+  } catch {
+    /* ignore */
+  }
   try {
     const cfg = readNodeConfigFile(ob.selfId);
     // 隐藏类开关只由启动模式决定：有头拉起时强制显示主窗/后台池窗/托盘，不被节点配置里
@@ -404,9 +577,9 @@ function applyPersistedNodeConfig(): void {
       cfg.hideTray = false;
     }
     if (typeof ob.applyConfig === 'function') ob.applyConfig(cfg);
-    w('boot.log', 'node config applied uin=' + ob.selfId + ' reverse=' + (cfg.reverseEnabled ? cfg.reverseWsUrl : 'off'));
+    w('boot.log', 'node config applied uin=' + ob.selfId + ' file=' + configFile + ' mtime=' + configMtime + ' reverse=' + (cfg.reverseEnabled ? cfg.reverseWsUrl : 'off'));
   } catch (e: any) {
-    w('boot.log', 'node config apply failed: ' + (e && e.message));
+    w('boot.log', 'node config apply failed file=' + configFile + ': ' + (e && e.message));
   }
 }
 
@@ -500,6 +673,7 @@ function watchSend(ch: string, meta: any, payload?: any): void {
         ob.nickname = li.nick;
         if (ob.refreshReverse) ob.refreshReverse();
         applyPersistedNodeConfig();
+        scheduleGroupWarmup();
         w('boot.log', 'self(observed)=' + ob.selfId + ' nick=' + ob.nickname);
       } else if (ob && ob.selfId && !ob.nickname) {
         // 身份已定、昵称未回填时，按 uin 从登录列表补取昵称 / uid
@@ -543,6 +717,7 @@ function watchSend(ch: string, meta: any, payload?: any): void {
           ob.nickname = li.nick;
           if (ob.refreshReverse) ob.refreshReverse();
           applyPersistedNodeConfig();
+          scheduleGroupWarmup();
         }
         w('qr.log', 'onQRCodeLoginSucceed ' + JSON.stringify(snap).slice(0, 500));
       } else if (nm === 'nodeIKernelLoginListener/onUserLoggedIn' || nm === 'nodeIKernelLoginListener/onLoginSucceed') {
@@ -555,6 +730,7 @@ function watchSend(ch: string, meta: any, payload?: any): void {
           ob.nickname = li.nick;
           if (ob.refreshReverse) ob.refreshReverse();
           applyPersistedNodeConfig();
+          scheduleGroupWarmup();
         }
         w('qr.log', nm + ' ' + JSON.stringify(snap).slice(0, 500));
       } else if (nm === 'nodeIKernelLoginListener/onQRCodeSessionFailed') {
@@ -565,6 +741,9 @@ function watchSend(ch: string, meta: any, payload?: any): void {
     }
     if (/^nodeIKernelMsgListener\/(onRecvActiveMsg|onActiveMsgInfoUpdate|onMsgInfoListUpdate)$/.test(nm)) {
       handleMsgList(cmd.payload);
+    }
+    if (/onRichMediaDownloadComplete$/.test(nm)) {
+      handleRichMediaComplete(cmd.payload);
     }
     // 命令名统计：定位 QQ 自己拉历史走哪条命令
     try {
@@ -591,6 +770,13 @@ function watchSend(ch: string, meta: any, payload?: any): void {
     if (/onGroupListUpdate$/.test(nm)) {
       try {
         mergeGroupList(cmd.payload);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (/onGroupDetailInfoChange$/.test(nm)) {
+      try {
+        mergeGroupDetailInfo(cmd.payload);
       } catch {
         /* ignore */
       }
@@ -801,7 +987,7 @@ function messageToText(message: any): string {
     }
     const d = seg.data || {};
     if (seg.type === 'text') parts.push(d.text || '');
-    else if (seg.type === 'at') parts.push('@' + (d.name || d.qq || d.uin || ''));
+    else if (seg.type === 'at') parts.push('@' + (d.name || d.qq || d.uin || d.uid || ''));
     else if (seg.type === 'face') parts.push('[表情]');
     else if (seg.type === 'image') parts.push('[图片]');
     else if (seg.type === 'record') parts.push('[语音]');
@@ -811,6 +997,44 @@ function messageToText(message: any): string {
     // reply / button 等阶段一不展开，忽略
   }
   return parts.join('');
+}
+
+// 出站本地图片元素：仅当 file/path 指向本机已存在文件时构造 picElement（elementType 2）。
+// 远程 URL、base64、纯 fileUuid 场景本轮不上传、不回发，返回 null 并落探针日志，待内核上传会话样本对齐。
+function outLocalImageElement(d: any): any | null {
+  const raw = String(d.file || d.path || d.image || '');
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw) || /^base64:\/\//i.test(raw)) return null;
+  const fp = raw.replace(/^file:\/\//i, '');
+  let abs = fp;
+  try { if (!path.isAbsolute(abs)) abs = path.resolve(abs); } catch { /* ignore */ }
+  let size = 0;
+  try {
+    if (!fs.existsSync(abs)) return null;
+    size = fs.statSync(abs).size;
+  } catch { return null; }
+  const name = path.basename(abs);
+  return {
+    elementType: 2,
+    elementId: '',
+    picElement: {
+      picSubType: 0,
+      picSubSubType: null,
+      fileName: name,
+      fileSize: String(size),
+      picWidth: 0,
+      picHeight: 0,
+      original: true,
+      md5HexStr: '',
+      sourcePath: abs,
+      thumbPath: null,
+      transferStatus: 0,
+      progress: 0,
+      picType: 1000,
+      invalidState: 0,
+      fileUuid: '',
+    },
+  };
 }
 
 // 构造出站 msgElements：文本段走 textElement；json/ark 段走 arkElement
@@ -830,11 +1054,31 @@ function buildOutboundElements(message: any): any[] {
 
   // 出站 @ 元素：atType 1=全体成员，2=成员；atUid=uin，atNtUid=uid（与入站 textElement 结构对称）
   const pushAt = (qq: any, uid: any, name: any) => {
-    qq = String(qq || ''); uid = String(uid || ''); name = String(name || '');
-    const isAll = qq === '0' || /^全体/.test(name || '');
-    const atUin = isAll ? '0' : qq;
-    const atNtUid = isAll ? '' : (uid || uidForUin(qq) || '');
-    const nick = isAll ? '全体成员' : (name || atUin || atNtUid);
+    let atUin = String(qq || '');
+    let atNtUid = String(uid || '');
+    name = String(name || '');
+    const allTokens = ['0', 'all', 'All', 'ALL', '全体成员', '全体', '@all', '@全体成员'];
+    const isAll = allTokens.includes(atUin) || /^全体/.test(name) || atNtUid === 'all';
+
+    if (isAll) {
+      atUin = '0';
+      atNtUid = '';
+      name = '全体成员';
+    } else {
+      // 兼容下游把内部 uid 错放进 qq，或只传 uid、只传 uin 的情况。
+      if (/^u_/.test(atUin)) {
+        atNtUid = atUin;
+        atUin = '';
+      }
+      if (/^u_/.test(atNtUid)) {
+        if (!atUin) atUin = uinForUid(atNtUid) || '';
+      } else if (atUin) {
+        atNtUid = atNtUid || uidForUin(atUin) || '';
+      }
+      if (!name) name = nickForAt(atNtUid, atUin);
+    }
+
+    const nick = name || atUin || atNtUid;
     flushText();
     out.push({
       elementType: 1,
@@ -858,15 +1102,15 @@ function buildOutboundElements(message: any): any[] {
     });
   };
 
-  // 纯文本兜底：内嵌的 @数字号 / @全体成员 也拆成 at 元素，防止退化成纯文本数字号
+  // 纯文本兜底：内嵌的 @数字号 / @uid / @全体成员 也拆成 at 元素，防止退化成纯文本号
   const pushText = (raw: string) => {
     if (!raw) return;
-    const re = /@(\d{5,12}|全体成员|全体)/g;
+    const re = /@(u_[A-Za-z0-9_-]{8,}|\d{5,12}|全体成员|全体|all)/gi;
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(raw))) {
       if (m.index > last) textBuf += raw.slice(last, m.index);
-      if (/^全体/.test(m[1])) pushAt('0', '', '全体成员');
+      if (/^(全体|all)/i.test(m[1])) pushAt('0', '', '全体成员');
       else pushAt(m[1], '', '');
       last = re.lastIndex;
     }
@@ -918,9 +1162,28 @@ function buildOutboundElements(message: any): any[] {
     } else if (seg.type === 'text') pushText(d.text || '');
     else if (seg.type === 'at') pushAt(d.qq || d.uin || '', d.uid || d.atNtUid || '', d.name || '');
     else if (seg.type === 'face') textBuf += '[表情]';
-    else if (seg.type === 'image') textBuf += '[图片]';
-    else if (seg.type === 'record') textBuf += '[语音]';
-    else if (seg.type === 'video') textBuf += '[视频]';
+    else if (seg.type === 'image') {
+      const picEl = outLocalImageElement(d);
+      if (picEl) {
+        flushText();
+        out.push(picEl);
+      } else {
+        textBuf += '[图片]';
+        try { w('media-out-probe.log', 'image outbound unsupported: ' + JSON.stringify(d).slice(0, 500)); } catch { /* ignore */ }
+      }
+    }
+    else if (seg.type === 'record') {
+      textBuf += '[语音]';
+      try { w('media-out-probe.log', 'record outbound unsupported: ' + JSON.stringify(d).slice(0, 500)); } catch { /* ignore */ }
+    }
+    else if (seg.type === 'video') {
+      textBuf += '[视频]';
+      try { w('media-out-probe.log', 'video outbound unsupported: ' + JSON.stringify(d).slice(0, 500)); } catch { /* ignore */ }
+    }
+    else if (seg.type === 'file') {
+      textBuf += '[文件]';
+      try { w('media-out-probe.log', 'file outbound unsupported: ' + JSON.stringify(d).slice(0, 500)); } catch { /* ignore */ }
+    }
   }
   flushText();
   const els: any[] = [];
@@ -932,32 +1195,66 @@ function buildOutboundElements(message: any): any[] {
   return els;
 }
 
-const HELP_ACTIONS = [
+interface HelpActionSeed {
+  action: string;
+  desc?: string;
+  params?: Record<string, string>;
+}
+
+const HELP_ACTIONS: HelpActionSeed[] = [
   { action: 'help', desc: '查看全部可用指令与参数说明' },
   { action: 'get_status', desc: '运行状态', params: {} },
   { action: 'get_system_status', desc: '系统状态（操作系统 / 内存 / 运行时间）', params: {} },
+  { action: 'system_status', desc: 'get_system_status 别名', params: {} },
   { action: 'get_version_info', desc: '实现版本与协议版本', params: {} },
   { action: 'get_login_info', desc: '当前账号', params: {} },
   { action: 'get_node_config', desc: '本节点 OneBot 运行配置', params: {} },
-  { action: 'apply_config', desc: '热应用节点配置（反向 WS / Token / 心跳）', params: { reverseEnabled: 'true/false', reverseWsUrl: 'ws://…', token: '…', heartbeatMs: '10000' } },
+  { action: 'apply_config', desc: '热应用节点配置（反向 WS / Token / 心跳 / 窗口策略）', params: { reverseEnabled: 'true/false', reverseWsUrl: 'ws://…', token: '…', heartbeatMs: '10000' } },
   { action: 'get_group_list', desc: '群列表', params: {} },
-  { action: 'get_group_info', desc: '单个群资料（取自缓存）', params: { group_id: '群号' } },
+  { action: 'get_group_info', desc: '单个群资料（群名/成员数/上限/群主/备注/创建时间/介绍；介绍需详情回调回填）', params: { group_id: '群号' } },
   { action: 'get_group_member_list', desc: '群成员列表', params: { group_id: '群号' } },
   { action: 'get_group_member_info', desc: '单个群成员资料', params: { group_id: '群号', user_id: 'QQ 号或 uid' } },
   { action: 'get_stranger_info', desc: '陌生人资料（好友/群成员缓存）', params: { user_id: 'QQ 号或 uid' } },
   { action: 'get_friend_list', desc: '好友列表', params: {} },
-  { action: 'group_dump', desc: '群调试信息（含群主 uid/uin/昵称）', params: { group_id: '可选，群号' } },
-  { action: 'group_notify_list', desc: '待处理的群入群/邀请请求（调试用）', params: {} },
-  { action: 'friend_notify_list', desc: '好友加好友请求列表（调试用）', params: {} },
-  { action: 'set_group_add_request', desc: '接受/拒绝群入群或邀请请求', params: { flag: '请求标识', approve: 'true/false', reason: '可选备注' } },
-  { action: 'whoami', desc: '各渲染进程 peer 映射（调试用）', params: {} },
-  { action: 'win_windows', desc: '枚举/控制主进程窗口（P1 隐藏调试：hide/show/skip/restoreTaskbar）', params: { op: 'hide|show|skip|restoreTaskbar', wc_id: '可选 webContents id' } },
   { action: 'get_msg', desc: '按 message_id 取回缓存消息（引用回复用）', params: { message_id: '消息 ID' } },
-  { action: 'send_group_msg', desc: '发送群消息', params: { group_id: '群号', message: '文本' } },
-  { action: 'send_private_msg', desc: '发送私聊消息（好友可传 user_id=uin，或 peerUid）', params: { user_id: '好友 QQ 号（或 peerUid）', message: '文本' } },
+  { action: 'delete_msg', desc: '撤回近期缓存内的消息（message_id 需在消息缓存中；撤回结果以内核回包为准）', params: { message_id: '消息 ID' } },
+  { action: 'mark_msg_as_read', desc: '标记会话已读（传 group_id/user_id，或缓存内 message_id）', params: { group_id: '群号', user_id: 'QQ 号或 uid', message_id: '可选消息 ID' } },
+  { action: 'mark_group_msg_as_read', desc: '标记群会话已读', params: { group_id: '群号' } },
+  { action: 'mark_private_msg_as_read', desc: '标记私聊会话已读', params: { user_id: 'QQ 号或 uid' } },
+  { action: 'set_group_kick', desc: '踢出群成员（user_id 或 user_ids；reject_add_request 拉黑再加）', params: { group_id: '群号', user_id: 'QQ 号', user_ids: 'QQ 号数组', reject_add_request: 'bool', reason: '理由' } },
+  { action: 'set_group_ban', desc: '群成员禁言/解禁（duration 秒，0=解禁；时长口径待真机确认）', params: { group_id: '群号', user_id: 'QQ 号', duration: '秒' } },
+  { action: 'set_group_whole_ban', desc: '全员禁言开关', params: { group_id: '群号', enable: 'bool' } },
+  { action: 'set_group_card', desc: '设置/清空群名片（card 空串清空）', params: { group_id: '群号', user_id: 'QQ 号', card: '名片' } },
+  { action: 'set_group_name', desc: '修改群名', params: { group_id: '群号', group_name: '名称' } },
+  { action: 'set_group_leave', desc: '退群；群主且 is_dismiss=true 时解散群', params: { group_id: '群号', is_dismiss: 'bool' } },
+  { action: 'get_group_msg_history', desc: '群历史消息（本地缓存 + 内核历史 RPC）', params: { group_id: '群号', count: '可选 1-50' } },
+  { action: 'get_friend_msg_history', desc: '私聊历史消息（本地缓存 + 内核历史 RPC）', params: { user_id: 'QQ 号或 uid', count: '可选 1-50' } },
+  { action: 'send_group_msg', desc: '发送群消息', params: { group_id: '群号', message: '文本/消息段' } },
+  { action: 'send_private_msg', desc: '发送私聊消息（好友可传 user_id=uin，或 peerUid）', params: { user_id: '好友 QQ 号（或 peerUid）', message: '文本/消息段' } },
+  { action: 'send_msg', desc: '按 message_type 分发到群/私聊发送', params: { message_type: 'group|private', group_id: '群号', user_id: 'QQ 号或 uid', message: '文本/消息段' } },
   { action: 'poke', desc: '戳一戳某人（群传 group_id+user_id；私聊传 user_id）；别名 send_poke / friend_poke / group_poke', params: { group_id: '群号（私聊省略）', user_id: '目标 QQ 号或 uid' } },
   { action: 'resolve_contact', desc: 'uid/uin 双向解析（好友缓存）', params: { user_id: 'QQ 号或 uid' } },
+  { action: 'set_group_add_request', desc: '接受/拒绝群入群或邀请请求', params: { flag: '请求标识', approve: 'true/false', reason: '可选备注' } },
+  { action: 'group_notify_list', desc: '待处理的群入群/邀请请求（调试用）', params: {} },
+  { action: 'friend_notify_list', desc: '好友加好友请求列表（调试用）', params: {} },
+  { action: 'set_friend_add_request', desc: '同意/拒绝好友申请（flag 或 friend_uid+req_time）', params: { flag: 'uid|reqTime', approve: 'bool', remark: '审批后备注暂未接' } },
+  { action: 'delete_friend', desc: '删除好友（默认双向删除；block=拉黑）', params: { user_id: 'QQ 号或 uid', block: 'bool', both_del: 'bool' } },
+  { action: 'send_like', desc: '名片点赞（times 次数，默认 1）', params: { user_id: 'QQ 号或 uid', times: '次数' } },
+  { action: 'get_qr', desc: '获取登录二维码与登录阶段（桥私有接口）', params: {} },
+  { action: 'refresh_qr', desc: '主动拉取新二维码（桥私有接口）', params: {} },
+  { action: 'quick_login', desc: '按本机已有凭证 uin 快捷登录（桥私有接口）', params: { uin: '本机历史登录 QQ 号' } },
+  { action: 'password_login', desc: '账号密码登录（桥私有接口；验证码/新设备链路未完成）', params: { uin: 'QQ 号', password: '密码' } },
+  { action: 'get_login_list', desc: '本机历史登录账号列表（桥私有接口）', params: {} },
+  { action: 'group_dump', desc: '群调试信息（含群主 uid/uin/昵称）', params: { group_id: '可选，群号' } },
+  { action: 'whoami', desc: '各渲染进程 peer 映射（调试用）', params: {} },
+  { action: 'win_windows', desc: '枚举/控制主进程窗口（调试：hide/show/skip/restoreTaskbar）', params: { op: 'hide|show|skip|restoreTaskbar', wc_id: '可选 webContents id' } },
+  { action: 'rc_list', desc: '列出 Electron webContents（调试探针）', params: {} },
+  { action: 'rc_eval', desc: '在指定 webContents 执行 JS（私有高风险探针）', params: { wc_id: 'webContents id', expr: 'JS 表达式', timeout_ms: '可选超时毫秒' } },
+  { action: 'service_dump', desc: '枚举 session/Engine 各 get*Service 返回对象方法表、字段与签名（只读调试探针）', params: {} },
+  { action: 'engine_dump', desc: '枚举 wrapper/major 导出与 Engine/Session/Service 原型方法（调试探针）', params: {} },
+  { action: 'raw_rpc', desc: '直发任意内核命令（私有高风险探针）', params: { cmd: 'nodeIKernelXxxService/method', payload: 'RPC 参数数组', opts: '可选 peerId 等' } },
 ];
+
 function helpPayload(): any {
   return {
     name: BOT_NAME,
@@ -983,7 +1280,8 @@ ob.on('get_status', async () => ({ online: !!ob.ready, good: true, self_id: ob.s
 ob.on('get_node_config', async () => (typeof ob.getNodeConfig === 'function' ? ob.getNodeConfig() : {}));
 ob.on('apply_config', async (p: any) => {
   if (typeof ob.applyConfig === 'function') ob.applyConfig(p || {});
-  return { ok: true, config: typeof ob.getNodeConfig === 'function' ? ob.getNodeConfig() : {} };
+  const config = typeof ob.getNodeConfig === 'function' ? ob.getNodeConfig() : {};
+  return { ok: true, config };
 });
 ob.on('get_version_info', async () => ({
   app_name: BOT_NAME,
@@ -1212,37 +1510,148 @@ async function tryAutoLogin(): Promise<void> {
 
 // ---------- 群列表（onGroupListChange 推送合并缓存）----------
 const groupMap = new Map<string, any>(); // groupCode/uin -> 群原始记录
+const groupDetailMap = new Map<string, any>(); // groupCode/uin -> 群完整详情（onGroupDetailInfoChange 推送）
 let groupLastPushAt = 0; // 最近一次收到群列表推送的时间（用于“拉取后等推送”）
 let groupFetching = false; // 拉取互斥，避免轮询把请求叠起来
+const groupActivateCooldown = new Map<string, number>(); // 新群激活去重冷却
+const pendingGroupActivations = new Map<string, any>(); // 防抖合并待激活群
+let groupActivateTimer: ReturnType<typeof setTimeout> | null = null;
+let groupWarmupScheduled = false;
+const GROUP_ACTIVATE_COOLDOWN_MS = 10 * 60 * 1000;
+const GROUP_ACTIVATE_DEBOUNCE_MS = 300;
+
+function groupRecordKey(g: any): string {
+  return String((g && (g.groupCode || g.groupUin || g.groupId)) || '');
+}
+
+function hasGroupRecord(g: any): boolean {
+  const code = String((g && g.groupCode) || '');
+  const uin = String((g && g.groupUin) || '');
+  if (!code && !uin) return false;
+  for (const r of groupMap.values()) {
+    if (code && String(r.groupCode) === code) return true;
+    if (uin && String(r.groupUin) === uin) return true;
+  }
+  return false;
+}
+
+async function activateGroupSession(g: any): Promise<void> {
+  const key = groupRecordKey(g);
+  const peerUid = String((g && (g.groupCode || g.groupUin || g.groupId)) || '');
+  if (!key || !peerUid) return;
+  groupActivateCooldown.set(key, Date.now());
+  const peer = { chatType: 2, peerUid, guildId: '' };
+  try {
+    let r: any = await rpcCmd('nodeIKernelMsgService/getAioFirstViewLatestMsgsAndAddActiveChat', [{ peer, cnt: 1 }, null]);
+    if (!r || r.error || r.timeout) {
+      const anchor = { peer, msgId: '0', cnt: 1, queryOrder: true, appid: '' };
+      r = await rpcCmd('nodeIKernelMsgService/getMsgsIncludeSelfAndAddActiveChat', [anchor, null]);
+    }
+    const ok = !!(r && !r.error && !r.timeout);
+    w('action.log', 'group activate key=' + key + ' peer=' + peerUid + ' ok=' + ok + ' <- ' + safeJson(r, 300));
+    // 会话激活成功后预热成员表，避免首批消息因 uid→uin 冷缓存把 u_ 原始 uid 广播出去
+    if (ok) { try { warmGroupMembers(peerUid); } catch { /* ignore */ } }
+  } catch (e: any) {
+    w('action.log', 'group activate failed key=' + key + ' peer=' + peerUid + ' err=' + (e && e.message));
+  }
+}
+
+function flushGroupActivations(): void {
+  groupActivateTimer = null;
+  const pending = Array.from(pendingGroupActivations.values());
+  pendingGroupActivations.clear();
+  for (const g of pending) void activateGroupSession(g);
+}
+
+function queueGroupActivation(g: any): void {
+  const key = groupRecordKey(g);
+  if (!key) return;
+  const now = Date.now();
+  const last = groupActivateCooldown.get(key) || 0;
+  if (now - last < GROUP_ACTIVATE_COOLDOWN_MS) return;
+  pendingGroupActivations.set(key, g);
+  if (groupActivateTimer) return;
+  groupActivateTimer = setTimeout(flushGroupActivations, GROUP_ACTIVATE_DEBOUNCE_MS);
+}
+
+function scheduleGroupWarmup(): void {
+  if (groupWarmupScheduled) return;
+  groupWarmupScheduled = true;
+  setTimeout(() => {
+    fetchGroupList().catch((e: any) => w('action.log', 'group warmup err ' + (e && e.message)));
+  }, 1500);
+}
+
 function mergeGroupList(payload: any): void {
   const gl = payload && (payload.groupList || payload.list || payload.groupInfos || payload.groupInfoList);
   if (!gl) return;
   const arr: any[] = Array.isArray(gl) ? gl : Object.values(gl);
+  const updateType = payload && payload.updateType;
   let added = 0;
   for (const g of arr) {
     if (!g || typeof g !== 'object') continue;
     const key = g.groupCode || g.groupUin || g.groupId;
     if (!key) continue;
-    if (!groupMap.has(String(key))) added++;
+    const existed = hasGroupRecord(g);
     groupMap.set(String(key), g);
+    if (!existed) {
+      added++;
+      // 4 类空载荷通常是退群/移除事件；新增群才进入单次激活队列。
+      if (updateType !== 4) queueGroupActivation(g);
+    }
   }
   if (added) groupLastPushAt = Date.now();
   else if (arr.length) groupLastPushAt = Date.now();
 }
+// onGroupDetailInfoChange 回调：载荷可能是裸详情对象，也可能包一层 { detailInfo } / { result, detailInfo }
+function mergeGroupDetailInfo(payload: any): void {
+  const d = payload && (payload.detailInfo || payload.groupDetailInfo) || payload;
+  if (!d || typeof d !== 'object') return;
+  const code = d.groupCode || d.groupUin || d.groupId;
+  if (!code) return;
+  groupDetailMap.set(String(code), d);
+  if (d.groupUin) groupDetailMap.set(String(d.groupUin), d);
+  w('action.log', 'groupDetail cached code=' + code + ' keys=' + Object.keys(d).join(','));
+}
+function detailOf(g: any): any {
+  const code = g.groupCode || g.groupUin || g.groupId;
+  if (!code) return null;
+  return groupDetailMap.get(String(code)) || (g.groupUin ? groupDetailMap.get(String(g.groupUin)) : null) || null;
+}
 function normGroup(g: any): any {
+  const d = detailOf(g) || {};
   const uin = g.groupUin || g.groupCode || g.groupId || g.peerUid || g.uin || '';
   const code = g.groupCode || g.groupUin || '';
-  const owner = g.groupOwnerId || {};
-  // 群主的 memberUin 常为 "0"，此时只保留 uid（数字 QQ 号留给 owner_uin 兜底，避免前端显示一长串 uid）
-  const ownerUin = owner.memberUin && String(owner.memberUin) !== '0' ? String(owner.memberUin) : '';
+  const owner = d.groupExt && d.groupExt.groupOwnerId || g.groupOwnerId || {};
+  const ownerUid = d.ownerUid || owner.memberUid || '';
+  // 群主的 memberUin 常为 "0"，此时只保留 uid（数字 QQ 号留给 owner_id 兜底，避免前端显示一长串 uid）
+  const ownerUin = d.ownerUin || (owner.memberUin && String(owner.memberUin) !== '0' ? String(owner.memberUin) : '');
+  const ownerBuddy = ownerUid ? buddyByUid(ownerUid) : null;
+  const ownerNick = (ownerBuddy && ownerBuddy.coreInfo && ownerBuddy.coreInfo.nick) || '';
+  const memberCount = d.memberNum != null ? d.memberNum : g.memberCount != null ? g.memberCount : g.memberCountInGroup;
+  const maxMember = d.maxMemberNum != null ? d.maxMemberNum : g.maxMember != null ? g.maxMember : g.maxMemberCount;
+  const shutupRaw = d.shutUpAllTimestamp != null ? d.shutUpAllTimestamp
+    : g.groupShutupExpireTime != null ? g.groupShutupExpireTime
+    : g.shutUpAllTimestamp != null ? g.shutUpAllTimestamp
+    : g.groupShutupTime;
+  const shutup = Number(shutupRaw) || 0;
+  const createTime = Number(d.groupCreateTime != null ? d.groupCreateTime : g.createTime) || 0;
+  // 群简介仅取详情回调里的可读文本 fingerMemo/richFingerMemo；groupMemo 是摘要通道的字节 map，与简介不是同一字段，禁止回填
+  const description = d.fingerMemo || d.richFingerMemo || '';
   return {
     group_id: Number(uin) || uin,
     group_code: code,
-    group_name: g.groupName || g.name || g.groupRemark || '',
-    member_count: g.memberCount != null ? Number(g.memberCount) : g.memberCountInGroup != null ? Number(g.memberCountInGroup) : 0,
-    max_member_count: g.maxMember != null ? Number(g.maxMember) : g.maxMemberCount != null ? Number(g.maxMemberCount) : 0,
+    group_name: d.groupName || g.groupName || g.name || g.groupRemark || '',
+    member_count: Number(memberCount) || 0,
+    max_member_count: Number(maxMember) || 0,
     owner_id: Number(ownerUin) || 0,
-    owner_uid: owner.memberUid || '',
+    owner_uid: ownerUid || '',
+    owner_nickname: ownerNick,
+    group_remark: d.remarkName || g.remarkName || '',
+    group_create_time: createTime,
+    group_description: description,
+    group_all_shut: shutup > 0 ? -1 : 0,
+    is_top: !!(d.isTop != null ? d.isTop : g.isTop),
   };
 }
 function safeJson(v: any, max = 800): string {
@@ -1294,40 +1703,166 @@ ob.on('raw_rpc', async (p: any) => {
 
 // 调试口：枚举 session / msgService 原型上的方法名，定位历史消息等内核接口
 ob.on('service_dump', async () => {
-  const names = (obj: any): string[] => {
-    const seen = new Set<string>();
-    let cur = obj;
-    let depth = 0;
-    while (cur && depth < 5) {
-      for (const k of Object.getOwnPropertyNames(cur)) {
-        try { if (typeof obj[k] === 'function') seen.add(k); } catch { /* ignore */ }
-      }
-      cur = Object.getPrototypeOf(cur);
-      depth++;
-    }
-    return Array.from(seen).sort();
-  };
-  const ownKeys = (obj: any): string[] => {
-    try { return obj ? Object.getOwnPropertyNames(obj).slice(0, 60) : []; } catch { return []; }
-  };
-  const s = ntSession();
-  const ms = ntMsgService();
-  let wrapperExports: string[] = [];
-  try {
-    const w: any = require('../wrapper.node');
-    wrapperExports = Object.keys(w).slice(0, 40);
-  } catch { /* ignore */ }
-  return {
+  const resolved = probeResolveSession();
+  const s: any = resolved.session;
+  let ms: any = null;
+  try { ms = s && typeof s.getMsgService === 'function' ? s.getMsgService() : null; } catch { ms = null; }
+  const out: any = {
     ok: true,
+    resolveTrace: resolved.trace,
     sessionNull: !s,
     sessionType: s ? String(s.constructor && s.constructor.name) : '',
-    sessionOwnKeys: ownKeys(s),
-    wrapperExports,
-    sessionMethods: s ? names(s) : [],
+    sessionOwnKeys: s ? Object.getOwnPropertyNames(s).slice(0, 80) : [],
+    sessionMethods: s ? protoMethods(s) : [],
     hasMsgService: !!ms,
-    msgMethods: ms ? names(ms) : [],
-    msgOwnKeys: ms ? ownKeys(ms) : [],
+    msgMethods: ms ? protoMethods(ms) : [],
+    msgOwnKeys: ms ? Object.getOwnPropertyNames(ms).slice(0, 60) : [],
+    services: {},
+    engine: null,
   };
+
+  // 沿原型链收集 get* getter；只读调用取返回对象，不调返回对象的任何方法、不发请求
+  const collectGetters = (obj: any): string[] => {
+    const names = new Set<string>();
+    let cur: any = obj;
+    for (let d = 0; cur && d < 5; d++) {
+      for (const k of Object.getOwnPropertyNames(cur)) {
+        if (/^get[A-Z]/.test(k)) names.add(k);
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return Array.from(names).sort();
+  };
+  const KEY = /rkey|key|url|link|index|node|fetch|query|sign|ecdh|oidb|msf|remoting|sig|pic|image|rich|packet|sso/i;
+  const describe = (svc: any): any => {
+    let methods: string[] = [];
+    try { methods = protoMethods(svc); } catch { /* ignore */ }
+    let ownKeys: string[] = [];
+    try { ownKeys = Object.getOwnPropertyNames(svc).slice(0, 60); } catch { /* ignore */ }
+    // napi 方法拿不到参数名，仅记录函数 length（形参个数）与方法名
+    let sig: Record<string, number> = {};
+    try {
+      for (const m of methods) {
+        const f: any = svc[m];
+        if (typeof f === 'function') sig[m] = f.length;
+      }
+    } catch { /* ignore */ }
+    return {
+      type: String(svc.constructor && svc.constructor.name),
+      methods,
+      methodsOfInterest: methods.filter((m) => KEY.test(m)),
+      ownKeys,
+      sig,
+      fields: deep(svc, 0, new WeakSet(), 1),
+    };
+  };
+
+  // session 上各 service getter 返回对象枚举
+  if (s) {
+    for (const name of collectGetters(s)) {
+      let svc: any = null;
+      let err = '';
+      try { svc = s[name](); } catch (e: any) { err = String((e && e.message) || e); }
+      if (svc === null || svc === undefined) { out.services[name] = { null: true, err }; continue; }
+      try { out.services[name] = describe(svc); out.services[name].err = err; }
+      catch (e: any) { out.services[name] = { err: String((e && e.message) || e) }; }
+    }
+  }
+
+  // Engine 实例：枚举自身方法与 ECDH/Sig 等 getter 返回对象
+  let ei: any = resolved.engine || G.__engineInstance;
+  if (!ei) {
+    try {
+      const w: any = require('../wrapper.node');
+      const Eng: any = w.NodeIQQNTWrapperEngine;
+      if (Eng && typeof Eng.get === 'function') ei = Eng.get();
+    } catch { /* ignore */ }
+  }
+  if (ei) {
+    G.__engineInstance = ei;
+    out.engine = {
+      type: String(ei.constructor && ei.constructor.name),
+      methods: protoMethods(ei),
+      ownKeys: Object.getOwnPropertyNames(ei).slice(0, 80),
+      getters: {},
+    };
+    for (const name of collectGetters(ei)) {
+      let svc: any = null;
+      let err = '';
+      try { svc = ei[name](); } catch (e: any) { err = String((e && e.message) || e); }
+      if (svc === null || svc === undefined) { out.engine.getters[name] = { null: true, err }; continue; }
+      try { out.engine.getters[name] = describe(svc); out.engine.getters[name].err = err; }
+      catch (e: any) { out.engine.getters[name] = { err: String((e && e.message) || e) }; }
+    }
+  }
+
+  try {
+    const w: any = require('../wrapper.node');
+    out.wrapperExports = Object.keys(w).slice(0, 40);
+  } catch { /* ignore */ }
+  return out;
+});
+
+// 只读探查：读取经 getter 钩子截获的真实 service 实例与会话引用，核对 GroupService 是否可直连（只读枚举，不发请求、不注册 listener）
+ob.on('group_service_probe', async () => {
+  const out: any = { ok: true, cached: {}, sessions: [] };
+  const cache: any = G.__svcCache || {};
+  for (const [name, svc] of Object.entries(cache) as [string, any][]) {
+    let methods: string[] = [];
+    let sig: Record<string, number> = {};
+    try { methods = protoMethods(svc); } catch { /* ignore */ }
+    try { for (const m of methods) { const f: any = svc[m]; if (typeof f === 'function') sig[m] = f.length; } } catch { /* ignore */ }
+    out.cached[name] = {
+      type: String(svc.constructor && svc.constructor.name),
+      methods,
+      listenerMethods: methods.filter((m) => /Listener|listener|Kernel/i.test(m)),
+      sig,
+      ownKeys: Object.getOwnPropertyNames(svc).slice(0, 40),
+    };
+  }
+  const allSessions: any[] = G.__allSessions || [];
+  const svcSessions: any[] = G.__svcSessions || [];
+  const seen = new Set<any>();
+  const probeSession = (s: any, source: string): void => {
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    let sid = '';
+    try { sid = typeof s.getSessionId === 'function' ? String(s.getSessionId()) : ''; } catch (e: any) { sid = 'err:' + (e && e.message); }
+    let gs: any = null; let gsErr = ''; let ms: any = null; let msErr = '';
+    try { gs = typeof s.getGroupService === 'function' ? s.getGroupService() : null; } catch (e: any) { gsErr = String((e && e.message) || e); }
+    try { ms = typeof s.getMsgService === 'function' ? s.getMsgService() : null; } catch (e: any) { msErr = String((e && e.message) || e); }
+    if (gs && !G.__groupServiceInstance) {
+      G.__groupServiceInstance = gs;
+      if (!G.__svcCache) G.__svcCache = {};
+      G.__svcCache.getGroupService = gs;
+    }
+    let gsMethods: string[] = [];
+    try { gsMethods = gs ? protoMethods(gs) : []; } catch { /* ignore */ }
+    out.sessions.push({
+      source, type: String(s.constructor && s.constructor.name), sessionId: sid,
+      sameAsCached: s === G.__ntSession,
+      groupService: gs ? { type: String(gs.constructor && gs.constructor.name), methods: gsMethods } : { null: true, err: gsErr },
+      msgService: ms ? { type: String(ms.constructor && ms.constructor.name) } : { null: true, err: msErr },
+    });
+  };
+  allSessions.forEach((s) => probeSession(s, 'all'));
+  svcSessions.forEach((s) => probeSession(s, 'svc'));
+  if (G.__ntSession) probeSession(G.__ntSession, 'cached');
+  out.allSessionCount = allSessions.length;
+  out.sameSession = !!G.__ntSession && allSessions.length > 0 && G.__ntSession === allSessions[0];
+  const gs: any = cache.getGroupService || G.__groupServiceInstance;
+  if (gs) {
+    out.groupService = {
+      present: true,
+      type: String(gs.constructor && gs.constructor.name),
+      addListenerArity: typeof gs.addKernelGroupListener === 'function' ? gs.addKernelGroupListener.length : null,
+      removeListenerArity: typeof gs.removeKernelGroupListener === 'function' ? gs.removeKernelGroupListener.length : null,
+      methods: protoMethods(gs),
+    };
+  } else {
+    out.groupService = { present: false };
+  }
+  return out;
 });
 
 // 只读探针：枚举 wrapper/major 顶层导出与 Engine/Session 原型方法表，定位 session 工厂与转发管理器获取入口（不调用 native 方法）
@@ -1344,13 +1879,24 @@ ob.on('engine_dump', async () => {
     const svcNames = [
       'NodeIKernelMsgService', 'NodeIKernelBatchTransferService', 'NodeIKernelBatchUploadService',
       'NodeIKernelFlashTransferService', 'NodeIKernelRichMediaService', 'NodeIBatchUploadManager',
+      // P0 探针核对：群管 / 好友 / 账户资料 / 点赞 / 加好友（仅枚举原型方法名与形参个数，不调用）
+      'NodeIKernelGroupService', 'NodeIKernelBuddyService', 'NodeIKernelProfileService',
+      'NodeIKernelProfileLikeService', 'NodeIKernelAddBuddyService',
     ];
     out.serviceProtoMethods = {};
+    out.serviceProtoSig = {};
     for (const sn of svcNames) {
       const Cls: any = w[sn];
       try {
-        if (Cls && Cls.prototype) out.serviceProtoMethods[sn] = protoMethods(Cls.prototype);
-        else out.serviceProtoMethods[sn] = 'no-prototype';
+        if (Cls && Cls.prototype) {
+          out.serviceProtoMethods[sn] = protoMethods(Cls.prototype);
+          const sig: Record<string, number> = {};
+          for (const m of out.serviceProtoMethods[sn] as string[]) {
+            const f: any = Cls.prototype[m];
+            if (typeof f === 'function') sig[m] = f.length;
+          }
+          out.serviceProtoSig[sn] = sig;
+        } else out.serviceProtoMethods[sn] = 'no-prototype';
       } catch (e: any) { out.serviceProtoMethods[sn] = 'err:' + String((e && e.message) || e); }
     }
     // 类自身静态成员（静态工厂/单例获取入口）
@@ -1532,11 +2078,105 @@ async function fetchGroupMembers(gid: any): Promise<any[]> {
 ob.on('get_group_info', async (p: any) => {
   const gid = p && (p.group_id || p.groupId);
   for (const g of groupMap.values()) {
-    // OneBot v11 标准：data 直接是群字典
-    if (String(g.groupUin) === String(gid) || String(g.groupCode) === String(gid)) return normGroup(g);
+    if (String(g.groupUin) === String(gid) || String(g.groupCode) === String(gid)) {
+      // 详情未缓存时异步触发一次拉取，结果经 onGroupDetailInfoChange 回填；不阻塞本次响应
+      const code = String(g.groupCode || g.groupUin || '');
+      if (code && !groupDetailMap.has(code) && !groupDetailMap.has(String(g.groupUin || ''))) {
+        rpcCmd('nodeIKernelGroupService/getGroupDetailInfo', [{ groupCode: code }, null]).catch(() => undefined);
+      }
+      // OneBot v11 标准：data 直接是群字典（详情缓存命中时合并介绍/创建时间等扩展字段）
+      return normGroup(g);
+    }
   }
   return null;
 });
+
+// ---------- 群成员缓存预热 / uid→uin 按需等待 ----------
+// 重新注入后 memberNickCache 为空，入站群消息与戳一戳可能只带 uid；
+// 下游（如 AstrBot 插件）会对 user_id 直接 int()，透传 u_ 字符串会抛异常。
+const memberInflight = new Map<string, Promise<any[]>>();
+const memberCooldownUntil = new Map<string, number>();
+function warmGroupMembers(gid: any): void {
+  const code = String(codeForGroup(gid) || gid || '');
+  if (!code || memberInflight.has(code)) return;
+  if (Date.now() < (memberCooldownUntil.get(code) || 0)) return;
+  const task = fetchGroupMembers(code)
+    .then((ms) => {
+      memberCooldownUntil.set(code, Date.now() + (ms.length ? 10 * 60 * 1000 : 30 * 1000));
+      w('action.log', 'member warm gid=' + code + ' n=' + ms.length);
+      return ms;
+    })
+    .catch((e: any) => {
+      memberCooldownUntil.set(code, Date.now() + 15 * 1000);
+      w('action.log', 'member warm failed gid=' + code + ' ' + (e && e.message));
+      return [] as any[];
+    })
+    .finally(() => { memberInflight.delete(code); });
+  memberInflight.set(code, task);
+}
+// 未命中时单飞拉取一次群成员并有限等待；超时仍未解析则返回空串，由调用方保留原占位
+async function ensureGroupUin(gid: any, uid: any, maxWaitMs = 3000): Promise<string> {
+  const u = String(uid || '');
+  if (!u) return '';
+  const hit = uinForUid(u);
+  if (hit && /^\d+$/.test(String(hit))) return String(hit);
+  const code = String(codeForGroup(gid) || gid || '');
+  if (!code) return '';
+  warmGroupMembers(code);
+  const task = memberInflight.get(code);
+  if (task) {
+    let timer: any;
+    const timeout = new Promise<void>((r) => { timer = setTimeout(r, maxWaitMs); });
+    try { await Promise.race([task.catch(() => undefined), timeout]); } finally { clearTimeout(timer); }
+  }
+  const v = uinForUid(u);
+  return v && /^\d+$/.test(String(v)) ? String(v) : '';
+}
+// 群管写动作入参是数字 uin，而 native 写接口要 memberUid；未命中时同样单飞预热成员表
+async function ensureGroupUid(gid: any, uin: any, maxWaitMs = 3000): Promise<string> {
+  const q = String(uin || '');
+  if (!q) return '';
+  if (/^u_/.test(q)) return q;
+  const hit = uidForUin(q);
+  if (hit) return String(hit);
+  const code = String(codeForGroup(gid) || gid || '');
+  if (!code) return '';
+  warmGroupMembers(code);
+  const task = memberInflight.get(code);
+  if (task) {
+    let timer: any;
+    const timeout = new Promise<void>((r) => { timer = setTimeout(r, maxWaitMs); });
+    try { await Promise.race([task.catch(() => undefined), timeout]); } finally { clearTimeout(timer); }
+  }
+  const uid = uidForUin(q);
+  return uid ? String(uid) : '';
+}
+// 入站载荷偶尔直接带数字 uin（会话变更推送/部分消息类型），顺手固化双向映射与昵称缓存
+function rememberUidUin(uid: any, uin: any, extra?: { nickname?: string; card?: string }): void {
+  const u = String(uid || '');
+  const q = String(uin || '');
+  if (!u || !/^\d+$/.test(q)) return;
+  convertCache.set('uin:' + u, q);
+  convertCache.set('uid:' + q, u);
+  if (extra && (extra.nickname || extra.card)) {
+    const prev: any = memberNickCache.get('uid:' + u) || memberNickCache.get('uin:' + q) || {};
+    const entry = {
+      user_id: q,
+      uid: u,
+      nickname: extra.nickname || prev.nickname || '',
+      card: extra.card || prev.card || '',
+    };
+    memberNickCache.set('uid:' + u, entry);
+    memberNickCache.set('uin:' + q, entry);
+  }
+}
+function senderUinFromMsg(m: any): string {
+  if (!m) return '';
+  const si = m.senderInfo || {};
+  const direct = m.senderUin || si.uin || si.uinStr || si.senderUin;
+  return direct != null && direct !== '' ? String(direct) : '';
+}
+
 ob.on('get_group_member_list', async (p: any) => {
   const gid = p && (p.group_id || p.groupId);
   if (!gid) return [];
@@ -1624,6 +2264,163 @@ ob.on('get_msg', async (p: any) => {
   return placeholder;
 });
 
+// ---------- 撤回 / 已读（P0 消息域；方法名经 9.9.38 原型核对，载荷以实测回包为准）----------
+function kernelCallOk(r: any): boolean {
+  if (!r || !r.meta || r.meta.promiseStatue !== 'full') return false;
+  const pl = r.payload;
+  if (pl && typeof pl === 'object') {
+    if (typeof pl.result === 'number' && pl.result !== 0) return false;
+    if (typeof pl.errCode === 'number' && pl.errCode !== 0) return false;
+  }
+  return true;
+}
+function groupPeerOf(gid: any): any {
+  return { chatType: 2, peerUid: codeForGroup(String(gid || '')), guildId: '' };
+}
+function privatePeerOf(target: any): any {
+  const q = String(target || '');
+  const uid = /^u_/.test(q) ? q : (uidForUin(q) || '');
+  return { chatType: 1, peerUid: uid || q, guildId: '' };
+}
+function peerFromMsgRec(rec: any): any {
+  const chatType = Number(rec.chat_type) || (rec.message_type === 'group' ? 2 : 1);
+  return {
+    chatType,
+    peerUid: rec.peer_uid
+      || (chatType === 2 ? codeForGroup(rec.group_id) : (rec.sender_uid || rec.uid)),
+    guildId: '',
+  };
+}
+async function markPeerRead(peer: any, label: string): Promise<any> {
+  const r = await rpcCmd('nodeIKernelMsgService/setMsgRead', [peer], { peerId: mainPeer() || 2 });
+  const ok = kernelCallOk(r);
+  w('action.log', 'mark_read ' + label + ' peer=' + peer.peerUid + ' ok=' + ok + ' <- ' + safeJson(r, 800));
+  if (!ok) throw new Error('setMsgRead failed: ' + safeJson(r && r.payload, 300));
+  return { ok: true };
+}
+ob.on('delete_msg', async (p: any) => {
+  const id = String((p && (p.message_id || p.id || p.messageId)) || '');
+  if (!id) throw new Error('missing message_id');
+  const rec = msgCache.get(id);
+  if (!rec) {
+    // 撤回必须带真实 peer 与内核消息 ID；缓存只保留最近消息，未命中时不猜 seq/peer，避免误撤回。
+    throw new Error('message not in recent cache; cannot resolve recall peer/msgId: ' + id);
+  }
+  const peer = peerFromMsgRec(rec);
+  if (!peer.peerUid) throw new Error('cannot resolve recall peer for message ' + id);
+  // 静态线索为 recallMsg(peer, msgIds[])；msgId / msgSeq 哪种被内核接受以 result/errMsg 实测为准。
+  const r = await rpcCmd('nodeIKernelMsgService/recallMsg', [peer, [String(rec.message_id)]], { peerId: mainPeer() || 2 });
+  const ok = kernelCallOk(r);
+  w('action.log', 'delete_msg id=' + id + ' type=' + rec.message_type + ' peer=' + peer.peerUid + ' ok=' + ok + ' <- ' + safeJson(r, 1200));
+  if (!ok) throw new Error('recallMsg failed: ' + safeJson(r && r.payload, 400));
+  return { message_id: id };
+});
+ob.on('mark_group_msg_as_read', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  return markPeerRead(groupPeerOf(gid), 'group ' + gid);
+});
+ob.on('mark_private_msg_as_read', async (p: any) => {
+  const uid = p && (p.user_id || p.uid || p.peerUid);
+  if (uid == null || String(uid) === '') throw new Error('missing user_id');
+  return markPeerRead(privatePeerOf(uid), 'private ' + uid);
+});
+ob.on('mark_msg_as_read', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  const uid = p && (p.user_id || p.uid || p.peerUid);
+  const mid = p && (p.message_id || p.id);
+  if (gid != null && String(gid) !== '') return markPeerRead(groupPeerOf(gid), 'msg group ' + gid);
+  if (uid != null && String(uid) !== '') return markPeerRead(privatePeerOf(uid), 'msg private ' + uid);
+  if (mid) {
+    const rec = msgCache.get(String(mid));
+    if (rec) return markPeerRead(peerFromMsgRec(rec), 'msg id=' + mid);
+  }
+  throw new Error('mark_msg_as_read needs group_id/user_id or a cached message_id');
+});
+
+// ---------- 群管写动作（P0；方法名/参数顺序来自 9.9.38 原型与路线图附录 A.2，未做真机写验证）----------
+async function groupWriteRpc(label: string, method: string, args: any[]): Promise<any> {
+  const r = await rpcCmd('nodeIKernelGroupService/' + method, args, { peerId: mainPeer() || 2 });
+  const ok = kernelCallOk(r);
+  w('action.log', label + ' args=' + safeJson(args, 700) + ' ok=' + ok + ' <- ' + safeJson(r, 1200));
+  if (!ok) throw new Error(method + ' failed: ' + safeJson(r && r.payload, 400));
+  return { ok: true };
+}
+async function requireGroupMemberUid(gid: any, uinOrUid: any): Promise<string> {
+  const q = String(uinOrUid || '');
+  if (!q) throw new Error('missing user_id');
+  if (/^u_/.test(q)) return q;
+  if (!/^\d+$/.test(q)) throw new Error('bad user_id: ' + q);
+  const uid = await ensureGroupUid(gid, q, 3000);
+  if (!uid) throw new Error('cannot resolve member uid for user_id ' + q + ' (member list unavailable)');
+  return uid;
+}
+ob.on('set_group_kick', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const rawTargets: any[] = [];
+  if (p && p.user_id != null) rawTargets.push(p.user_id);
+  if (p && Array.isArray(p.user_ids)) rawTargets.push(...p.user_ids);
+  if (!rawTargets.length) throw new Error('missing user_id/user_ids');
+  const uids: string[] = [];
+  for (const u of rawTargets) uids.push(await requireGroupMemberUid(gid, u));
+  const refuseForever = !!(p && (p.reject_add_request ?? p.refuseForever ?? p.block));
+  const reason = String((p && (p.reason || p.kick_reason)) || '');
+  // 静态线索：kickMember(groupCode, memberUids[], refuseForever, kickReason)。写动作失败不自动换 V2 重试，避免重复踢人。
+  await groupWriteRpc('set_group_kick gid=' + gid, 'kickMember', [String(codeForGroup(gid)), uids, refuseForever, reason]);
+  return { group_id: gid, user_ids: rawTargets.map(String) };
+});
+ob.on('set_group_ban', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const uid = await requireGroupMemberUid(gid, p && p.user_id);
+  let duration = p && (p.duration ?? p.time ?? p.ban_duration);
+  duration = duration == null ? 30 * 60 : Number(duration);
+  if (!Number.isFinite(duration) || duration < 0) throw new Error('bad duration seconds: ' + duration);
+  // 路线图静态线索：setMemberShutUp(groupCode, [{uid, timeStamp}])，timeStamp 秒，0=解禁；绝对/相对口径待低危实测确认。
+  await groupWriteRpc('set_group_ban gid=' + gid + ' uid=' + uid + ' dur=' + duration,
+    'setMemberShutUp', [String(codeForGroup(gid)), [{ uid, timeStamp: duration }]]);
+  return { group_id: gid, user_id: p.user_id, duration };
+});
+ob.on('set_group_whole_ban', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const enable = p && p.enable != null ? !!p.enable : true;
+  await groupWriteRpc('set_group_whole_ban gid=' + gid + ' enable=' + enable,
+    'setGroupShutUp', [String(codeForGroup(gid)), enable]);
+  return { group_id: gid, enable };
+});
+ob.on('set_group_card', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const uid = await requireGroupMemberUid(gid, p && p.user_id);
+  const card = String((p && (p.card ?? p.group_card ?? p.nickname)) || '');
+  await groupWriteRpc('set_group_card gid=' + gid + ' uid=' + uid,
+    'modifyMemberCardName', [String(codeForGroup(gid)), uid, card]);
+  return { group_id: gid, user_id: p.user_id, card };
+});
+ob.on('set_group_name', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const name = String((p && (p.group_name ?? p.name)) || '');
+  if (!name) throw new Error('missing group_name');
+  // isNormalMember 语义为“是否普通成员改群名”；机器人为管理/群主时传 false，调用方可用 is_normal_member 覆盖。
+  const isNormalMember = !!(p && p.is_normal_member);
+  await groupWriteRpc('set_group_name gid=' + gid,
+    'modifyGroupName', [String(codeForGroup(gid)), name, isNormalMember]);
+  return { group_id: gid, group_name: name };
+});
+ob.on('set_group_leave', async (p: any) => {
+  const gid = p && (p.group_id || p.groupId);
+  if (gid == null || String(gid) === '') throw new Error('missing group_id');
+  const dismiss = !!(p && (p.is_dismiss ?? p.dismiss));
+  const code = String(codeForGroup(gid));
+  // 群主解散走 destroyGroup，成员/管理退群走 quitGroup；失败不自动换 V2，避免解散/退群语义重复触发。
+  await groupWriteRpc('set_group_leave gid=' + gid + ' dismiss=' + dismiss,
+    dismiss ? 'destroyGroup' : 'quitGroup', [code]);
+  return { group_id: gid, dismiss };
+});
+
 ob.on('rc_list', async () => {
   try {
     const { webContents } = require('electron');
@@ -1669,13 +2466,18 @@ ob.on('rc_eval', async (p: any) => {
 });
 
 // ---------- 内核 session / msgService 直连（绕开 IPC，JS 直接调 native）----------
-// 主动抓 session：既 hook init() 存 this，也 hook 静态 getNTWrapperSession 记录 QQ 自己传的参数
+// 主动抓 session：既 hook init() 存 this，也 hook 静态 getNTWrapperSession 记录 QQ 自己传的参数；
+// 所有出现过的 session 实例都收集到 __allSessions，供探针逐一探测哪个能取到 GroupService。
 try {
   const wn: any = require('../wrapper.node');
   const S: any = wn.NodeIQQNTWrapperSession;
+  if (!G.__allSessions) G.__allSessions = [];
+  const pushSession = (s: any): void => {
+    try { if (s && G.__allSessions.indexOf(s) < 0) G.__allSessions.push(s); } catch { /* ignore */ }
+  };
   const origInit: AnyFn = S.prototype.init;
   S.prototype.init = function (this: any) {
-    try { G.__ntSession = this; w('boot.log', 'SESSION captured via init()'); } catch { /* ignore */ }
+    try { G.__ntSession = this; pushSession(this); w('boot.log', 'SESSION captured via init()'); } catch { /* ignore */ }
     return origInit.apply(this, arguments as any);
   };
   const origGet: AnyFn = S.getNTWrapperSession;
@@ -1687,29 +2489,76 @@ try {
     }
     try {
       w('boot.log', 'getNTWrapperSession args=' + JSON.stringify([].slice.call(arguments)).slice(0, 300) + ' -> ' + (r ? 'HIT' : 'miss'));
-      if (r) G.__ntSession = r;
+      if (r) { G.__ntSession = r; pushSession(r); }
     } catch { /* ignore */ }
     return r;
   };
   w('boot.log', 'session hooks installed');
 } catch (e: any) { w('boot.log', 'session hook failed: ' + e.message); }
-// 关键：QQ 每次处理 IPC 请求都会调 session.getXxxService()，从 this 上截 session 实例
+// 关键：QQ 处理 IPC 请求时会在 main 侧 handler 内调 session.getXxxService()；
+// 包裹原型 getter：既截 session 实例，也把返回的真实 service 实例缓存下来（占位 session 上 getter 返回 null，
+// 但真实会话 handler 调用时返回非空实例，可借此拿到 GroupService 等直连入口）。
 try {
   const wn2: any = require('../wrapper.node');
   const SP: any = wn2.NodeIQQNTWrapperSession.prototype;
   let n = 0;
+  if (!G.__svcCache) G.__svcCache = {}; // getter 名 -> 真实 service 实例（首次非空即缓存）
+  if (!G.__svcSessions) G.__svcSessions = []; // 经过 getter 的 session 引用，用于区分真实会话与占位
   for (const name of Object.getOwnPropertyNames(SP)) {
     if (!/^get.*Service$/.test(name)) continue;
     const orig: AnyFn = SP[name];
     if (typeof orig !== 'function') continue;
     SP[name] = function (this: any) {
-      try { if (!G.__ntSession) { G.__ntSession = this; w('boot.log', 'SESSION captured via ' + name); } } catch { /* ignore */ }
-      return orig.apply(this, arguments as any);
+      let r: any;
+      try { r = orig.apply(this, arguments as any); } catch (e: any) { throw e; }
+      try {
+        if (!G.__ntSession) { G.__ntSession = this; w('boot.log', 'SESSION captured via ' + name); }
+        if (r !== null && r !== undefined) {
+          if (!G.__svcCache[name]) {
+            G.__svcCache[name] = r;
+            w('boot.log', 'SVC cached ' + name + ' type=' + (r.constructor && r.constructor.name));
+          }
+          if (G.__svcSessions.indexOf(this) < 0) G.__svcSessions.push(this);
+        }
+      } catch { /* ignore */ }
+      return r;
     };
     n++;
   }
   w('boot.log', 'service getter hooks installed count=' + n);
 } catch (e: any) { w('boot.log', 'service getter hook failed: ' + e.message); }
+// 直连实例截获：main handler 的 service 引用在 native 闭包内，不回 JS 调 session.getXxxService()；
+// 但实例调方法仍沿原型链。包裹 GroupService 高频只读方法，首次被调时缓存 this（真实 service 实例），仅透传不改行为。
+try {
+  const wg: any = require('../wrapper.node');
+  const GS: any = wg.NodeIKernelGroupService;
+  const GP: any = GS && GS.prototype;
+  const probeMethods = [
+    'getGroupList', 'getGroupDetailInfo', 'getGroupDetailInfoByFilter', 'getGroupAllInfo',
+    'getGroupExtList', 'getGroupProfileCardInfo', 'getGroupMemberCardInfo', 'getMemberInfo',
+    'getAllMemberList', 'batchQueryCachedGroupDetailInfo', 'getGroupInfoForJoinGroup',
+  ];
+  let hooked = 0;
+  if (GP) {
+    for (const m of probeMethods) {
+      const orig: AnyFn = GP[m];
+      if (typeof orig !== 'function') continue;
+      GP[m] = function (this: any) {
+        try {
+          if (this && this !== GP && !G.__groupServiceInstance) {
+            G.__groupServiceInstance = this;
+            if (!G.__svcCache) G.__svcCache = {};
+            G.__svcCache.getGroupService = this;
+            w('boot.log', 'GROUP SERVICE captured via proto ' + m + ' type=' + (this.constructor && this.constructor.name));
+          }
+        } catch { /* ignore */ }
+        return orig.apply(this, arguments as any);
+      };
+      hooked++;
+    }
+  }
+  w('boot.log', 'group service proto hooks installed count=' + hooked);
+} catch (e: any) { w('boot.log', 'group proto hook failed: ' + e.message); }
 function ntSession(): any {
   if (G.__ntSession) return G.__ntSession;
   const w: any = require('../wrapper.node');
@@ -1721,6 +2570,56 @@ function ntSession(): any {
 function ntMsgService(): any {
   const s = ntSession();
   return s && typeof s.getMsgService === 'function' ? s.getMsgService() : null;
+}
+// 只读探针：带参链路取 session/engine 实例，绕开 ntSession() 无参静态调用（原生断言 needs 1 arguments）。
+// 仅供 service_dump 枚举使用：只取实例与方法表，不调返回对象的业务方法、不发请求。
+function probeResolveSession(): { session: any; engine: any; trace: any } {
+  const trace: any = { steps: [] as string[] };
+  let session: any = G.__ntSession || null;
+  let engine: any = G.__engineInstance || null;
+  if (session) trace.steps.push('cached:__ntSession');
+  let w: any = null;
+  try { w = require('../wrapper.node'); } catch (e: any) { trace.wrapperErr = String((e && e.message) || e); }
+  if (w) {
+    const Sess: any = w.NodeIQQNTWrapperSession;
+    const Eng: any = w.NodeIQQNTWrapperEngine;
+    // 1) startup 链路：create → getSessionIdList → mainId → getNTWrapperSession(mainId)
+    if (!session) {
+      try {
+        const Su: any = w.NodeIQQNTStartupSessionWrapper;
+        if (Su) {
+          let su: any = null;
+          if (typeof Su.create === 'function') su = Su.create();
+          else { su = new Su(); }
+          if (su && typeof su.getSessionIdList === 'function') {
+            const idMap = su.getSessionIdList();
+            const entries: [string, any][] = idMap instanceof Map ? Array.from(idMap.entries()) : Object.entries(idMap || {});
+            const nt = entries.find(([, v]) => String(v).startsWith('nt_'));
+            const mainId: any = nt ? nt[1] : (entries[0] ? entries[0][1] : null);
+            if (mainId != null && Sess && typeof Sess.getNTWrapperSession === 'function') {
+              session = Sess.getNTWrapperSession(mainId);
+              if (session) { G.__ntSession = session; trace.steps.push('startup:mainId=' + mainId); }
+            }
+          }
+        }
+      } catch (e: any) { trace.startupErr = String((e && e.message) || e); }
+    }
+    // 2) 静态单例 Sess.get()（原型存在才调；不调无参 getNTWrapperSession）
+    if (!session && Sess && typeof Sess.get === 'function') {
+      try { session = Sess.get(); if (session) { G.__ntSession = session; trace.steps.push('static:get'); } }
+      catch (e: any) { trace.staticGetErr = String((e && e.message) || e); }
+    }
+    // 3) Engine.get() 取实例，再把实例传给 getNTWrapperSession(engine)
+    if (!engine && Eng && typeof Eng.get === 'function') {
+      try { engine = Eng.get(); if (engine) G.__engineInstance = engine; }
+      catch (e: any) { trace.engineErr = String((e && e.message) || e); }
+    }
+    if (!session && engine && Sess && typeof Sess.getNTWrapperSession === 'function') {
+      try { session = Sess.getNTWrapperSession(engine); if (session) { G.__ntSession = session; trace.steps.push('engine:factory'); } }
+      catch (e: any) { trace.fromEngineErr = String((e && e.message) || e); }
+    }
+  }
+  return { session, engine, trace };
 }
 // ---------- 历史消息：内核 RPC 拉取 + 本地入站缓存兜底 ----------
 function historySegs(m: any): { segs: any[]; text: string } {
@@ -1743,21 +2642,13 @@ function historySegs(m: any): { segs: any[]; text: string } {
       segs.push({ type: 'face', data: { id: Number(id) || 0 } });
       text += '[表情]';
     } else if (e.picElement) {
-      const pe = e.picElement;
-      segs.push({ type: 'image', data: {
-        file: pe.fileUuid || pe.fileName || '',
-        url: pe.originImageUrl || '',
-        file_uuid: pe.fileUuid || '',
-        md5: pe.md5HexStr || '',
-        sub_type: pe.picSubType != null ? Number(pe.picSubType) : undefined,
-        name: pe.fileName || '',
-      } });
+      segs.push(picSegment(e.picElement, m));
       text += '[图片]';
     } else if (e.pttElement) {
-      segs.push({ type: 'record', data: { file: e.pttElement.fileUuid || '', name: e.pttElement.fileName || '' } });
+      segs.push(recordSegment(e.pttElement));
       text += '[语音]';
     } else if (e.videoElement) {
-      segs.push({ type: 'video', data: { file: e.videoElement.fileUuid || '' } });
+      segs.push(videoSegment(e.videoElement));
       text += '[视频]';
     } else if (e.replyElement) {
       const re = e.replyElement;
@@ -1766,6 +2657,10 @@ function historySegs(m: any): { segs: any[]; text: string } {
     } else if (e.arkElement) {
       segs.push({ type: 'json', data: { data: '' } });
       text += '[卡片]';
+    } else if (e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement) {
+      const fwd = e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement;
+      segs.push({ type: 'forward', data: { res_id: fwd.resId || fwd.msgResid || fwd.fileUuid || '', name: fwd.fileName || '', element_type: Number(e.elementType) } });
+      text += '[合并转发]';
     } else if (e.marketFaceElement) {
       const mf = e.marketFaceElement;
       segs.push({ type: 'image', data: { file: mf.emojiId || mf.fileUuid || 'marketface', name: mf.faceName || mf.emojiName || '' } });
@@ -2039,10 +2934,11 @@ function mergeBuddyList(payload: any): void {
     if (buddyInit && !inCooldown) {
       for (const b of fresh) {
         const ci = b.coreInfo || {};
-        const ev = {
-          post_type: 'notice', notice_type: 'friend_added',
+        const ev: any = {
+          post_type: 'notice', notice_type: 'friend_add',
           time: Math.floor(Date.now() / 1000), self_id: ob.selfId || 0,
           user_id: Number(b.uin) || b.uin, uid: b.uid || '', nickname: ci.nick || '',
+          legacy_notice_type: 'friend_added',
         };
         try { ob.broadcast(ev); } catch { /* ignore */ }
         w('msgs.log', 'FRIEND_ADDED ' + JSON.stringify(ev).slice(0, 500));
@@ -2182,11 +3078,14 @@ function nickForAt(uid: string, uin: string): string {
 function buildAtSeg(te: any): { seg: any; text: string } {
   const atUin = String(te.atUid || '');
   const atUid = String(te.atNtUid || '');
-  let name = String(te.content || '').replace(/^@/, '').trim();
-  if (!name) name = nickForAt(atUid, atUin);
+  const isAll = Number(te.atType) === 1 || atUin === '0' || (/全体/.test(String(te.content || '')) && !atUid);
+  let name = String(te.content || te.atTxt || '').replace(/^@/, '').trim();
+  if (!name || /^\d+$|^u_/.test(name)) name = nickForAt(atUid, atUin) || String(te.atTxt || '');
+  const segData: any = { qq: isAll ? 'all' : atUin, name: isAll ? '全体成员' : (name || atUid), uid: atUid };
+  if (isAll) segData.role = 'all';
   return {
-    seg: { type: 'at', data: { qq: atUin, name, uid: atUid } },
-    text: '@' + (name || atUin || atUid) + ' ',
+    seg: { type: 'at', data: segData },
+    text: '@' + (segData.name || atUin || atUid) + ' ',
   };
 }
 ob.on('resolve_contact', async (p: any) => {
@@ -2270,14 +3169,17 @@ function mergeBuddyReq(payload: any): void {
     const uid = r.friendUid || '';
     if (!uid) continue;
     const pending = r.isDecide !== true && r.isAgreed !== true;
+    const reqTime = Number(r.reqTime) || 0;
+    // flag 编码 friendUid|reqTime，审批时即使本地缓存被淘汰也能从 flag 还原 reqTime；旧纯 uid flag 仍兼容
+    const flag = reqTime ? uid + '|' + reqTime : uid;
     const rec = {
-      flag: uid,
+      flag,
       uid,
       user_id: Number(uinForUid(uid)) || uinForUid(uid) || uid,
       nickname: r.friendNick || '',
       comment: r.extWords || '',
       source_group: String(r.groupCode || ''),
-      req_time: Number(r.reqTime) || 0,
+      req_time: reqTime,
       pending,
       raw: r,
     };
@@ -2286,7 +3188,7 @@ function mergeBuddyReq(payload: any): void {
       const ev = {
         post_type: 'request', time: Math.floor(Date.now() / 1000), self_id: ob.selfId || 0,
         request_type: 'friend', sub_type: 'add',
-        user_id: rec.user_id, uid, nickname: rec.nickname, comment: rec.comment, flag: uid,
+        user_id: rec.user_id, uid, nickname: rec.nickname, comment: rec.comment, flag: rec.flag,
       };
       try { ob.broadcast(ev); } catch { /* ignore */ }
       w('msgs.log', 'FRIEND_REQ ' + JSON.stringify(rec).slice(0, 1000));
@@ -2313,6 +3215,70 @@ ob.on('set_group_add_request', async (p: any) => {
   return { ok, flag, approve, operateType, group_id: rec.group_id, user_id: rec.user_id, response: r };
 });
 
+// ---------- 好友域写动作（P0；方法名/载荷来自路线图附录 A.3，未做真机写验证）----------
+async function nativeSvcWriteRpc(label: string, svc: string, method: string, args: any[]): Promise<any> {
+  const r = await rpcCmd('nodeIKernel' + svc + 'Service/' + method, args, { peerId: mainPeer() || 2 });
+  const ok = kernelCallOk(r);
+  w('action.log', label + ' args=' + safeJson(args, 500) + ' ok=' + ok + ' <- ' + safeJson(r, 1200));
+  if (!ok) throw new Error(method + ' failed: ' + safeJson(r && r.payload, 400));
+  return { ok: true };
+}
+function parseFriendFlag(flag: any): { uid: string; reqTime: number } {
+  const f = String(flag || '');
+  const i = f.indexOf('|');
+  if (i >= 0) return { uid: f.slice(0, i), reqTime: Number(f.slice(i + 1)) || 0 };
+  return { uid: f, reqTime: 0 };
+}
+ob.on('set_friend_add_request', async (p: any) => {
+  let uid = '';
+  let reqTime = 0;
+  if (p && p.flag) {
+    const f = parseFriendFlag(p.flag);
+    uid = f.uid;
+    reqTime = f.reqTime;
+  }
+  const directUid = p && (p.friend_uid || p.uid);
+  if (!uid && directUid) uid = String(directUid);
+  if (!reqTime && p && p.req_time != null) reqTime = Number(p.req_time) || 0;
+  const rec = uid ? buddyReqMap.get(uid) : undefined;
+  if (!reqTime && rec) reqTime = Number(rec.req_time) || Number(rec.raw && rec.raw.reqTime) || 0;
+  if (!uid) throw new Error('missing flag/friend_uid');
+  if (!reqTime) throw new Error('missing reqTime: request not cached and flag has no timestamp; pass req_time explicitly');
+  // OB11 用 approve；兼容 accept 命名。remark 需走单独的好友备注写接口（P1），本动作不猜测审批字段。
+  const accept = p && p.approve !== undefined ? !!p.approve : !(p && p.accept === false);
+  await nativeSvcWriteRpc('set_friend_add_request uid=' + uid + ' accept=' + accept,
+    'Buddy', 'approvalFriendRequest', [{ friendUid: uid, reqTime, accept }]);
+  buddyReqMap.delete(uid);
+  return { flag: (p && p.flag) || uid, approve: accept, friend_uid: uid };
+});
+ob.on('delete_friend', async (p: any) => {
+  const target = p && (p.user_id ?? p.friend_uid ?? p.uid);
+  if (target == null || String(target) === '') throw new Error('missing user_id/friend_uid');
+  const q = String(target);
+  const uid = /^u_/.test(q) ? q : uidForUin(q);
+  if (!uid) throw new Error('cannot resolve friend uid for ' + q + ' (not in friend cache; pass friend_uid directly)');
+  const tempBlock = !!(p && (p.block ?? p.temp_block));
+  // 默认双向删除；调用方显式 both_del=false 时仅解除好友关系（以内核实际语义为准，待真机验证）。
+  const tempBothDel = p && p.both_del === false ? false : !(p && p.temp_both_del === false);
+  await nativeSvcWriteRpc('delete_friend uid=' + uid, 'Buddy', 'delBuddy',
+    [{ friendUid: uid, tempBlock, tempBothDel }]);
+  return { user_id: q, friend_uid: uid };
+});
+ob.on('send_like', async (p: any) => {
+  const target = p && (p.user_id ?? p.uid);
+  if (target == null || String(target) === '') throw new Error('missing user_id');
+  const q = String(target);
+  const uid = /^u_/.test(q) ? q : uidForUin(q);
+  if (!uid) throw new Error('cannot resolve uid for ' + q + ' (not in friend/profile cache; pass uid directly)');
+  let times = Number((p && (p.times ?? p.count ?? p.like_count)) || 1);
+  if (!Number.isInteger(times) || times <= 0) throw new Error('bad times: ' + times);
+  if (times > 50) throw new Error('times too large (max 50 per call)');
+  // sourceId=71 与 doLikeTollCount 字段为静态接口线索，未真机验证；内核拒绝时错误会进 action.log。
+  await nativeSvcWriteRpc('send_like uid=' + uid + ' times=' + times, 'ProfileLike', 'setBuddyProfileLike',
+    [{ friendUid: uid, sourceId: 71, doLikeCount: times, doLikeTollCount: 0 }]);
+  return { user_id: q, times };
+});
+
 ob.on('send_private_msg', async (p: any) => {
   let uid = String((p && (p.peerUid || '')) || '');
   const uinIn = String((p && (p.user_id || p.target_id || p.uin)) || '');
@@ -2328,7 +3294,8 @@ ob.on('send_private_msg', async (p: any) => {
   const r = await rpcCmd('nodeIKernelMsgService/sendMsg', [obj], { peerId: (p && p.peerId) || mainPeer() || 2 });
   const ok = !!(r && r.meta && r.meta.promiseStatue === 'full');
   w('action.log', 'send_private_msg uid=' + uid + ' uin=' + uin + ' ok=' + ok + ' <- ' + JSON.stringify(r).slice(0, 1200));
-  return { ok, user_id: uin || uid, uid, response: r };
+  // sendMsg 内核回包当前只带 result/errMsg，不返回新消息 ID；先显式留空，等出站消息回声匹配后再补真实 message_id。
+  return { ok, message_id: null, user_id: uin || uid, uid, response: r };
 });
 ob.on('whoami', async () => ({ peers: peerMap(), main: mainPeer(), ready: !!ob.ready }));
 // P1 窗口调试：枚举主进程 BrowserWindow，支持手动 hide/show/skipTaskbar 验证隐藏可行性
@@ -2378,12 +3345,15 @@ ob.on('send_group_msg', async (p: any) => {
   const r = await rpcCmd('nodeIKernelMsgService/sendMsg', [obj], { peerId: peer });
   const ok = !!(r && r.meta && r.meta.promiseStatue === 'full');
   w('action.log', 'send_group_msg gid=' + gid + ' peer=' + peer + ' ok=' + ok + ' <- ' + JSON.stringify(r).slice(0, 2000));
-  return { ok, group_id: gid, peer, response: r };
+  // sendMsg 内核回包当前只带 result/errMsg，不返回新消息 ID；先显式留空，等出站消息回声匹配后再补真实 message_id。
+  return { ok, message_id: null, group_id: gid, peer, response: r };
 });
 // OneBot v11 通用发送（aiocqhttp 的 bot.send_msg 走这个）→ 按 message_type 分发
 ob.on('send_msg', async (p: any) => {
   const type = String((p && p.message_type) || '');
-  const isGroup = type === 'group' || type !== 'private' && p && p.group_id != null && p.user_id == null;
+  const hasGroup = !!(p && p.group_id != null && String(p.group_id) !== '');
+  const hasUser = !!(p && (p.user_id != null || p.peerUid != null) && String(p.user_id ?? p.peerUid) !== '');
+  const isGroup = type === 'group' || (type !== 'private' && (hasGroup || (!hasUser && !type)));
   const target = ob.actions.get(isGroup ? 'send_group_msg' : 'send_private_msg');
   if (!target) return { ok: false, error: 'send handler missing' };
   w('action.log', 'send_msg type=' + (isGroup ? 'group' : 'private') + ' -> ' + (isGroup ? 'send_group_msg' : 'send_private_msg'));
@@ -2477,12 +3447,26 @@ function pokeGrayTipFromElements(els: any): any {
   }
   return null;
 }
-function broadcastPoke(m: any, isGroup: boolean, poke: any): void {
+async function broadcastPoke(m: any, isGroup: boolean, poke: any): Promise<void> {
   const senderUid = poke.senderUid || m.senderUid || '';
   const receiverUid = poke.receiverUid || '';
-  const senderUin = poke.senderUin || uinForUid(senderUid) || '';
-  // 被戳者 uin 解析不到时保留 uid 占位，绝不兜底成 selfId——否则插件会把“戳别人”误判成“戳机器人”
-  const receiverUin = poke.receiverUin || uinForUid(receiverUid) || '';
+  let senderUin: any = poke.senderUin || uinForUid(senderUid) || '';
+  // 被戳者 uin 解析不到时保留 uid 占位，绝不盲目兜底成 selfId——否则插件会把“戳别人”误判成“戳机器人”；
+  // 唯一例外：receiverUid 经 selfUid 比对确实是机器人自己，此时用 selfId 数字化。
+  let receiverUin: any = poke.receiverUin || uinForUid(receiverUid) || '';
+  if (!receiverUin && receiverUid && ob && ob.selfUid && String(receiverUid) === String(ob.selfUid)) {
+    receiverUin = String(ob.selfId || '');
+  }
+  if (isGroup) {
+    if (senderUid && !/^\d+$/.test(String(senderUin))) {
+      senderUin = await ensureGroupUin(m.peerUid, senderUid, 2500) || senderUin;
+    }
+    if (receiverUid && !/^\d+$/.test(String(receiverUin))) {
+      receiverUin = await ensureGroupUin(m.peerUid, receiverUid, 2500) || receiverUin;
+    }
+  }
+  if (senderUid && /^\d+$/.test(String(senderUin))) rememberUidUin(senderUid, senderUin);
+  if (receiverUid && /^\d+$/.test(String(receiverUin))) rememberUidUin(receiverUid, receiverUin);
   const ev: any = {
     post_type: 'notice',
     notice_type: 'notify',
@@ -2674,7 +3658,7 @@ function probeForwardElements(m: any, els: any[]): void {
   } catch { /* ignore */ }
 }
 const seqCache = new Map<string, number>(); // peerUid -> 已见过的最大 msgSeq，用于识别"打开会话时的批量回填"
-function handleMsgList(payload: any): void {
+async function handleMsgList(payload: any): Promise<void> {
   try {
     try { const _l = toArray(payload && payload.msgList); w('msgdbg.log', 'in len=' + _l.length + ' msgListType=' + (payload && typeof payload.msgList) + ' keys=' + Object.keys(payload || {}).join('/')); } catch { /* ignore */ }
 
@@ -2703,14 +3687,14 @@ function handleMsgList(payload: any): void {
       if (!els.length) continue;
       // 戳一戳：grayTip bizType=12，转成 poke notice，不作为普通消息广播
       const poke = pokeGrayTipFromElements(els);
-      if (poke) { broadcastPoke(m, isGroup, poke); continue; }
+      if (poke) { await broadcastPoke(m, isGroup, poke); continue; }
       const segs: any[] = [];
       let text = '';
       for (const e of els) {
         if (e.textElement) {
           const te = e.textElement;
           let c = te.content || '';
-          if (Number(te.atType) > 0 && (te.atUid || te.atNtUid)) {
+          if (Number(te.atType) > 0 && (te.atUid || te.atNtUid || Number(te.atType) === 1)) {
             const at = buildAtSeg(te);
             segs.push(at.seg);
             text += at.text;
@@ -2724,21 +3708,13 @@ function handleMsgList(payload: any): void {
           segs.push({ type: 'face', data: { id: Number(id) || 0 } });
           text += '[表情]';
         } else if (e.picElement) {
-          const pe = e.picElement;
-          segs.push({ type: 'image', data: {
-            file: pe.fileUuid || pe.fileName || '',
-            url: pe.originImageUrl || '',
-            file_uuid: pe.fileUuid || '',
-            md5: pe.md5HexStr || '',
-            sub_type: pe.picSubType != null ? Number(pe.picSubType) : undefined,
-            name: pe.fileName || '',
-          } });
+          segs.push(picSegment(e.picElement, m));
           text += '[图片]';
         } else if (e.pttElement) {
-          segs.push({ type: 'record', data: { file: e.pttElement.fileUuid || '', name: e.pttElement.fileName || '' } });
+          segs.push(recordSegment(e.pttElement));
           text += '[语音]';
         } else if (e.videoElement) {
-          segs.push({ type: 'video', data: { file: e.videoElement.fileUuid || '' } });
+          segs.push(videoSegment(e.videoElement));
           text += '[视频]';
         } else if (e.replyElement) {
           const re = e.replyElement;
@@ -2748,6 +3724,10 @@ function handleMsgList(payload: any): void {
           try { w('ark-probe.log', 'ARK elementType=' + e.elementType + ' ' + JSON.stringify(e).slice(0, 4000)); } catch { /* ignore */ }
           segs.push({ type: 'json', data: { data: '' } });
           text += '[卡片]';
+        } else if (e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement) {
+          const fwd = e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement;
+          segs.push({ type: 'forward', data: { res_id: fwd.resId || fwd.msgResid || fwd.fileUuid || '', name: fwd.fileName || '', element_type: Number(e.elementType) } });
+          text += '[合并转发]';
         } else if (e.marketFaceElement) {
           const mf = e.marketFaceElement;
           segs.push({ type: 'image', data: { file: mf.emojiId || mf.fileUuid || 'marketface', name: mf.faceName || mf.emojiName || '' } });
@@ -2758,7 +3738,13 @@ function handleMsgList(payload: any): void {
       const t = text.trim();
       if (!isHistory && isDuplicate(m.peerUid, m.senderUid, text)) continue;
 
-      const senderUin = uinForUid(m.senderUid);
+      let senderUin: any = uinForUid(m.senderUid) || senderUinFromMsg(m) || '';
+      if (m.senderUid && /^\d+$/.test(String(senderUin))) {
+        rememberUidUin(m.senderUid, senderUin, {
+          nickname: m.sendMemberName || m.sendNickName || '',
+          card: m.sendRemarkName || '',
+        });
+      }
       const ev: any = {
         post_type: 'message',
         time: Number(m.msgTime) || Math.floor(Date.now() / 1000),
@@ -2776,8 +3762,19 @@ function handleMsgList(payload: any): void {
           card: m.sendRemarkName || '',
         },
       };
-      if (isGroup) ev.group_id = uinForGroupPeer(m.peerUid);
-      else { ev.user_id = senderUin || m.senderUid || ''; ev.uid = m.senderUid || ''; }
+      if (isGroup) {
+        const code = String(m.peerUid || '');
+        // 新加入群尚未进 groupMap：先补一条最小记录保证 group_id 可解析，再后台单次激活会话订阅后续推送；
+        // 真实群号/群名等群列表推送到达后由 mergeGroupList 回填覆盖。
+        if (code && !hasGroupRecord({ groupCode: code, groupUin: code })) {
+          groupMap.set(code, { groupCode: code, groupUin: code, peerUid: code });
+          queueGroupActivation({ groupCode: code, groupUin: code });
+          w('action.log', 'lazy group record added code=' + code);
+        }
+        ev.group_id = uinForGroupPeer(m.peerUid);
+        // OB11 群消息同样带顶层 user_id；冷缓存未解析时先放占位，广播前会再尝试成员表解析覆盖
+        ev.user_id = ev.sender.user_id;
+      } else { ev.user_id = senderUin || m.senderUid || ''; ev.uid = m.senderUid || ''; }
 
       cacheMessage(ev, m);
       // 自己发出 / 自我会话回灌的消息：只入缓存，不广播下游、不触发本地指令，
@@ -2794,13 +3791,27 @@ function handleMsgList(payload: any): void {
         w('msgs.log', 'HISTCACHE ' + (isBackfill ? 'seq' : 'time') + ' ' + ev.message_type + ' ' + ev.message_id + ' seq=' + String(m.msgSeq || '') + ' t=' + ev.time);
         continue; // 历史回填：只进缓存，不广播、不下发指令与插件
       }
+      // 实时群消息：成员缓存未命中时单飞拉取并有限等待，尽量保证广播出去的 user_id 是数字 QQ 号，
+      // 避免下游插件 int(u_xxx) 崩溃；超时仍未解析则保留 uid 占位（raw_info.uid 不丢）。
+      if (isGroup && m.senderUid && !/^\d+$/.test(String(ev.sender.user_id))) {
+        const resolvedUin = await ensureGroupUin(m.peerUid, m.senderUid, 3000);
+        if (resolvedUin) {
+          senderUin = resolvedUin;
+          ev.sender.user_id = Number(resolvedUin) || resolvedUin;
+          ev.user_id = ev.sender.user_id;
+          rememberUidUin(m.senderUid, resolvedUin, { nickname: ev.sender.nickname, card: ev.sender.card });
+        }
+      }
       try { ob.broadcast(ev); } catch { /* ignore */ }
       w('msgs.log', 'ONEBOT ' + JSON.stringify(ev).slice(0, 1200));
 
       // 本地指令 #LB（#QP 为兼容别名）：回复机器人名/版本、操作系统、内存、运行时间（群聊、私聊均响应；
       // 自己发的消息已在上方 isSelfMsg 分支跳过，不会走到这里）
-      const cmdText = t.replace(/\s+/g, '').toUpperCase();
+      // 判定只看纯文本段：剔除 @昵称、[图片]/[语音] 等占位拼接，避免 "@机器人 #LB" 这类消息匹配失败。
+      const plainText = segs.filter((s: any) => s && s.type === 'text').map((s: any) => (s.data && s.data.text) || '').join('');
+      const cmdText = plainText.replace(/@\S+/g, '').replace(/\s+/g, '').toUpperCase();
       if (cmdText === '#LB' || cmdText === '#QP') {
+        w('msgcmd.log', '#LB hit plain="' + plainText + '" type=' + (isGroup ? 'group' : 'private') + ' peer=' + String(m.peerUid || m.senderUid));
         void systemStatusHandler().then((st: any) => {
           const reply = String((st && st.text) || '状态获取失败');
           if (isGroup) { void sendText(2, m.peerUid, reply); }
@@ -2902,6 +3913,7 @@ try {
           ob.nickname = li.nick;
           if (ob.refreshReverse) ob.refreshReverse();
           applyPersistedNodeConfig();
+          scheduleGroupWarmup();
           w('boot.log', 'self=' + ob.selfId + ' nick=' + ob.nickname);
         };
         // 只有登录完成后的主界面窗口才算「已登录」；登录页 / 空白窗 / 隐藏池窗都不算
@@ -2928,6 +3940,7 @@ try {
               ob.selfUid = '';
               ob.nickname = '';
               applyPersistedNodeConfig();
+              scheduleGroupWarmup();
               w('boot.log', 'self(partition)=' + ob.selfId);
             }
           }).catch(() => { rpcMiss++; });

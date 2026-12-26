@@ -1,6 +1,6 @@
 {
   "name": "qqonebot-win",
-  "version": "0.0.1-beta",
+  "version": "0.0.2-beta",
   "description": "QQ NT → OneBot v11 桥接（Windows 内存注入，TypeScript 桥接层，运行时零第三方依赖）",
   "license": "MIT",
   "main": "dist/inject.js",
