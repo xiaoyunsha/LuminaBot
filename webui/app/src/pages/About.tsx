@@ -4,8 +4,7 @@ const BOT_NAME = 'LuminaBot'
 const BOT_VERSION = '0.0.2-beta'
 const GROUP_NAME = '小云鲨交流群-罗小黑聚集地'
 const GROUP_ID = '1092075510'
-const GROUP_URL =
-  'https://qun.qq.com/universal-share/share?ac=1&authKey=eXcNSXIsMR%2BRXc1KjBVvGLz5m7hyIMhJZUgcjfspqFDXhaE6oFGlIyBcocTfKslp&busi_data=eyJncm91cENvZGUiOiIxMDkyMDc1NTEwIiwidG9rZW4iOiJsQlRFdys0aGJxbjdzblE1ZEluUFgyV0dSVHQ3YjFnVnZDSTVsbmJrdzJ6bklReWVsU1FaL3c5R05LV2FaUFZDIiwidWluIjoiMTYyODk3OTkxMyJ9&data=ovZ5yCYhlp6qbdX0rHJDverUCCB7iPis6RbV5rVL3F9XAH72WjiFp10FFbE-aM3RwwoHPsjYJCVzSxpfWhKbvQ&svctype=4&tempid=h5_group_info'
+const GROUP_URL = 'https://qm.qq.com/q/i1KPWVRcL6'
 
 const META = [
   { label: '版本', value: BOT_VERSION, mono: true },

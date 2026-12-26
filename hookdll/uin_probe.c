@@ -8,7 +8,7 @@
  *  4) 只从账号语境目录段提取 uin：Tencent Files\<号>、qqnt_<号>、qq-browser-<号>、
  *     gamecenterpub-<号>；文件名里的序号（leveldb 编号等）不计入。
  *
- * 输出：stdout 纯 JSON，形如 [{"pid":18780,"uin":"1628979913"}, ...]；
+ * 输出：stdout 纯 JSON，形如 [{"pid":18780,"uin":"123456789"}, ...]；
  *       诊断与错误只走 stderr，后端解析 stdout。
  *
  * 编译（MSVC BuildTools，x64）：
