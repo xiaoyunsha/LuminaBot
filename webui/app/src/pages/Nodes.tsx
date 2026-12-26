@@ -67,7 +67,7 @@ export default function Nodes() {
         return list.find((n) => n.uin)?.uin || list[0]?.uin || ''
       })
     } catch {
-      // 接口暂时不可用时沿用现有列表，下一轮轮询再校正
+      // 保留旧列表，等待下轮轮询
     } finally {
       setLoading(false)
     }
@@ -83,30 +83,30 @@ export default function Nodes() {
 
   useEffect(() => {
     if (node) setForm({ ...node.config })
-    // 仅在选中节点切换时重置表单；轮询刷新不打断正在编辑的内容
+    // 轮询刷新不覆盖编辑中的表单
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node?.uin])
 
-  // mdui-switch 的 checked 为 property，需通过 ref 同步
+  // mdui-switch 的 checked 是 property，不能只靠 React 属性同步
   useEffect(() => {
     if (switchRef.current) {
       ;(switchRef.current as unknown as { checked: boolean }).checked = form.reverseEnabled
     }
   }, [form.reverseEnabled])
 
-  const onSave = async () => {
+  const persist = async () => {
     if (!node?.uin || saving) return
     setSaving(true)
     setError('')
     setNotice('')
     const r = await saveNodeConfig(node.uin, { ...form })
     setSaving(false)
-    if (r.ok) {
-      setNotice('已保存，并热应用到当前桥')
-      await load()
-    } else {
+    if (!r.ok) {
       setError(r.error || '保存失败')
+      return
     }
+    setNotice('已保存，并尝试热应用到当前桥；桥离线时将在下次注入时读取。')
+    await load()
   }
 
   const canEdit = !!node?.uin
@@ -163,7 +163,7 @@ export default function Nodes() {
         </div>
 
         {/* 右：配置面板 */}
-        <div className="flex-1" style={{ padding: 16 }}>
+        <div className="config-pane">
           {!node ? (
             <div className="empty" style={{ height: 240 }}>
               <span className="empty-title">还没有选择节点</span>
@@ -224,8 +224,7 @@ export default function Nodes() {
 
                 <FieldRow label="反向 WS 地址" hint="ws:// 或 wss://">
                   <input
-                    className="field mono"
-                    style={{ width: '100%' }}
+                    className="field mono field-full"
                     value={form.reverseWsUrl}
                     disabled={!form.reverseEnabled}
                     placeholder="ws://127.0.0.1:6199/ws"
@@ -236,8 +235,7 @@ export default function Nodes() {
                 <div className="field-grid">
                   <FieldRow label="访问 Token" hint="留空则不校验">
                     <input
-                      className="field mono"
-                      style={{ width: '100%' }}
+                      className="field mono field-full"
                       value={form.token}
                       placeholder="Bearer Token"
                       onChange={(e) => setForm({ ...form, token: e.target.value })}
@@ -248,8 +246,7 @@ export default function Nodes() {
                       type="number"
                       min={3}
                       max={600}
-                      className="field mono"
-                      style={{ width: '100%' }}
+                      className="field mono field-full"
                       value={sec}
                       onChange={(e) =>
                         setForm({ ...form, heartbeatMs: Math.max(3, Math.min(600, Number(e.target.value) || 3)) * 1000 })
@@ -259,7 +256,7 @@ export default function Nodes() {
                 </div>
 
                 <div className="field-row">
-                  <mdui-button variant="filled" onClick={onSave} disabled={saving || !canEdit} style={{ height: 32, padding: '0 16px' }}>
+                  <mdui-button variant="filled" onClick={persist} disabled={saving || !canEdit} style={{ height: 32, padding: '0 16px' }}>
                     {saving ? '保存中…' : '保存配置'}
                   </mdui-button>
                   {notice && <span className="text-accent" style={{ fontSize: 11.5 }}>{notice}</span>}
@@ -267,7 +264,7 @@ export default function Nodes() {
                 </div>
 
                 <p className="text-mute" style={{ fontSize: 10.5, lineHeight: 16 }}>
-                  配置按 QQ 号保存在本地节点目录，注入启动时自动读取；保存后对当前运行的桥热应用，无需重启 QQ。
+                  配置按 QQ 号保存在本地节点目录，注入启动时自动读取；反向 WS、Token 与心跳保存后热应用。
                 </p>
               </div>
             </div>

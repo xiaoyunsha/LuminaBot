@@ -86,16 +86,26 @@ export function readLog(path: string): Promise<{ name: string; lines: string[]; 
   return json('/api/logs?file=' + encodeURIComponent(path))
 }
 
-// 代理到 QQ 桥（8899；传入 pid 时按端口名册路由到对应注入实例）
-export function bridge(action: string, params: Record<string, unknown> = {}, pid?: number): Promise<any> {
+// pid 用于多实例端口路由；timeoutMs 仅慢 RPC 调试时透传
+export function bridge(
+  action: string,
+  params: Record<string, unknown> = {},
+  pid?: number,
+  timeoutMs?: number,
+): Promise<any> {
   return json('/api/bridge', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, params, ...(pid ? { pid } : {}) }),
+    body: JSON.stringify({
+      action,
+      params,
+      ...(pid ? { pid } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }),
   })
 }
 
-// ---------- 节点配置（每个注入的 QQ 实例一份独立 OneBot 配置） ----------
+// ---------- 节点配置 ----------
 
 export interface NodeConfig {
   reverseEnabled: boolean
@@ -145,7 +155,13 @@ export function getNodeConfig(uin: string): Promise<{ config: NodeConfig }> {
 export function saveNodeConfig(
   uin: string,
   cfg: Partial<NodeConfig>,
-): Promise<{ ok: boolean; config: NodeConfig; appliedPid?: number; error?: string }> {
+): Promise<{
+  ok: boolean
+  config: NodeConfig
+  appliedPid?: number
+  applyResult?: any
+  error?: string
+}> {
   return json('/api/nodes/' + encodeURIComponent(uin) + '/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -153,7 +169,7 @@ export function saveNodeConfig(
   })
 }
 
-// ---------- 实时事件 WebSocket（同源 /api/ws，后端中转桥广播） ----------
+// ---------- 实时事件 ----------
 
 export type BridgeEventHandler = (ev: any) => void
 
@@ -201,7 +217,7 @@ function scheduleWsReconnect() {
   }, 3000)
 }
 
-// 应用启动时调用一次；断线由内部自动重连
+// 断线自动重连
 export function ensureBridgeWs() {
   if (bridgeWs || typeof window === 'undefined') return
   openBridgeWs()

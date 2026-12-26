@@ -83,7 +83,7 @@ export default function LogPanel() {
             value={sel}
             onChange={(e) => setSel(e.target.value)}
             className="field mono"
-            style={{ maxWidth: 180, background: 'var(--panel)' }}
+            style={{ maxWidth: 180 }}
           >
             {logs.map((l) => (
               <option key={l.path} value={l.path} style={{ background: 'var(--panel)' }}>

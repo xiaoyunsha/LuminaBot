@@ -1,7 +1,7 @@
 import Section from '../components/Section'
 
 const BOT_NAME = 'LuminaBot'
-const BOT_VERSION = '0.0.1-beta'
+const BOT_VERSION = '0.0.2-beta'
 const GROUP_NAME = '小云鲨交流群-罗小黑聚集地'
 const GROUP_ID = '1092075510'
 const GROUP_URL =

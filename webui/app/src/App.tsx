@@ -3,6 +3,7 @@ import { bridge, getSystem, ensureBridgeWs, type SystemInfo } from './api'
 import { deriveStatus } from './status'
 import Overview from './pages/Overview'
 import Nodes from './pages/Nodes'
+import Debug from './pages/Debug'
 import About from './pages/About'
 import ProcessPanel from './components/ProcessPanel'
 import LogPanel from './components/LogPanel'
@@ -13,12 +14,13 @@ export interface BridgeData {
   system: SystemInfo | null
 }
 
-type PageKey = 'overview' | 'inject' | 'logs' | 'nodes' | 'about'
+type PageKey = 'overview' | 'inject' | 'logs' | 'debug' | 'nodes' | 'about'
 
 const NAV: { key: PageKey; label: string; desc: string }[] = [
   { key: 'overview', label: '总览', desc: '系统状态、运行时间与内存' },
   { key: 'inject', label: '进程注入', desc: '枚举 QQ 进程并接入桥' },
   { key: 'logs', label: '运行日志', desc: '查看并打包运行日志' },
+  { key: 'debug', label: '接口调试', desc: '按实例浏览并调用当前 OneBot 接口' },
   { key: 'about', label: '关于', desc: '版本信息与交流群' },
 ]
 
@@ -58,6 +60,13 @@ function NavIcon({ page }: { page: PageKey }) {
         <path d="M9.5 12h6M9.5 15.5h6" />
       </svg>
     )
+  if (page === 'debug')
+    return (
+      <svg {...props}>
+        <path d="M8 9l-3.5 3L8 15M16 9l3.5 3L16 15" />
+        <path d="M13.5 6l-3 12" />
+      </svg>
+    )
   if (page === 'nodes')
     return (
       <svg {...props}>
@@ -85,7 +94,22 @@ function NavIcon({ page }: { page: PageKey }) {
 export default function App() {
   const [data, setData] = useState<BridgeData>({ status: null, login: null, system: null })
   const [page, setPage] = useState<PageKey>('overview')
+  const [navOpen, setNavOpen] = useState(false)
   const [, setInjecting] = useState(false)
+
+  const go = (key: PageKey) => {
+    setPage(key)
+    setNavOpen(false)
+  }
+
+  useEffect(() => {
+    if (!navOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNavOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [navOpen])
 
   const refresh = useCallback(async () => {
     const [st, lg, sy] = await Promise.all([
@@ -111,19 +135,25 @@ export default function App() {
   const selfId = derived.accountId > 0 ? String(derived.accountId) : ''
   const current = NAV.find((n) => n.key === page) || NODE_NAV
 
-  // 节点配置入口：仅在桥已接入（注入 QQ 之后）才出现
+  // 调试 / 节点入口依赖桥实例：仅在桥已接入（注入 QQ 之后）才出现
   const showNodes = derived.reachable
 
-  const navItems = showNodes ? [...NAV, NODE_NAV] : NAV
+  const navItems = NAV.filter((n) => n.key !== 'debug' || showNodes)
+  if (showNodes) navItems.push(NODE_NAV)
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      <div
+        className={`nav-scrim ${navOpen ? 'open' : ''}`}
+        onClick={() => setNavOpen(false)}
+        aria-hidden="true"
+      />
+      <aside className={`sidebar ${navOpen ? 'nav-open' : ''}`}>
         <div className="brand">
           <span className="brand-logo">L</span>
           <span className="flex-1">
             <span className="brand-title">LuminaBot</span>
-            <span className="brand-sub">0.0.1-beta · OneBot v11</span>
+            <span className="brand-sub">0.0.2-beta · OneBot v11</span>
           </span>
         </div>
 
@@ -134,7 +164,7 @@ export default function App() {
               <button
                 key={item.key}
                 type="button"
-                onClick={() => setPage(item.key)}
+                onClick={() => go(item.key)}
                 aria-current={active ? 'page' : undefined}
                 className={`nav-item ${active ? 'active' : ''}`}
               >
@@ -168,6 +198,11 @@ export default function App() {
       <div className="main-col">
         <header className="topbar">
           <div className="topbar-inner">
+            <button className="nav-toggle" type="button" aria-label="打开导航菜单" onClick={() => setNavOpen(true)}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+                <path d="M4 7h16M4 12h16M4 17h16" />
+              </svg>
+            </button>
             <div className="crumb">
               <div className="crumb-line">
                 <span className="crumb-label">控制台</span>
@@ -190,6 +225,7 @@ export default function App() {
               <ProcessPanel onBusyChange={setInjecting} />
             )}
             {page === 'logs' && <LogPanel />}
+            {page === 'debug' && <Debug />}
             {page === 'nodes' && <Nodes />}
             {page === 'about' && <About />}
           </div>

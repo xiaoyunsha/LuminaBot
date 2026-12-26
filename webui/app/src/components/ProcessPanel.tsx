@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Section from './Section'
 import { getProcesses, getNodes, launchQq, inject, reinject, bridge, type QqProcess, type NodeInfo, type LoginAccount, type LoginMethod } from '../api'
 import { readCache, writeCache } from '../cache'
@@ -24,6 +25,9 @@ const LOGIN_METHODS: { key: LoginMethod; title: string; desc: string }[] = [
   { key: 'quick', title: '快捷登录', desc: '本机历史凭证自动续接；唯一账号自动登，多账号列出待选' },
   { key: 'password', title: '账号密码登录', desc: '桥起来后自动提交账号密码；需验证码或新设备验证时回退扫码' },
 ]
+
+// 快捷登录和密码登录的验证链路尚未稳定，先隐藏入口；桥侧动作保留。
+const ALTERNATE_LOGIN_ENABLED = false
 
 function phaseText(phase: string): string {
   switch (phase) {
@@ -95,79 +99,81 @@ function LoginCard({
   }
 
   return (
-    <div className="inset-panel" style={{ marginTop: 10, padding: '14px 16px' }}>
+    <div className="inset-panel login-card">
       <div className="row-name-line" style={{ marginBottom: 10 }}>
         <span className="metric-label">登录方式</span>
         <span className="chip chip-warn">{phaseText(node.phase)}</span>
       </div>
 
-      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-        <div style={{ flex: '0 0 auto', textAlign: 'center' }}>
+      <div className="login-split">
+        <div className="qr-col">
           {qrUrl ? (
-            <img src={qrUrl} alt="登录二维码" style={{ width: 148, height: 148, borderRadius: 12, background: '#fff' }} />
+            <img src={qrUrl} alt="登录二维码" className="qr-img" />
           ) : (
-            <div className="empty" style={{ width: 148, height: 148 }}>
+            <div className="empty qr-img">
               <span className="empty-hint">等待出码</span>
             </div>
           )}
-          <div style={{ marginTop: 8, display: 'flex', gap: 8, justifyContent: 'center' }}>
+          <div className="qr-actions">
             <mdui-button variant="outlined" disabled={busy} onClick={() => run('refresh_qr', {})}>
               刷新二维码
             </mdui-button>
           </div>
         </div>
 
-        <div style={{ flex: '1 1 220px', minWidth: 220 }}>
-          {node.loginAccounts.length > 0 && (
-            <>
-              <div className="metric-label" style={{ marginBottom: 6 }}>快捷登录（本机凭证）</div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
-                {node.loginAccounts.map((acc: LoginAccount) => (
-                  <div key={acc.uin} className="row-item" style={{ padding: '8px 10px' }}>
-                    <span className="avatar-md">{(acc.nick || acc.uin).match(/[A-Za-z0-9]/)?.[0]?.toUpperCase() || 'Q'}</span>
-                    <div className="row-main">
-                      <div className="row-name-line">
-                        <span className="truncate" style={{ fontSize: 12.5, color: 'var(--ink)' }}>{acc.nick || acc.uin}</span>
-                        <span className="row-sub">{acc.displayAccount || acc.uin}</span>
+        {ALTERNATE_LOGIN_ENABLED && (
+          <div style={{ flex: '1 1 220px', minWidth: 220 }}>
+            {node.loginAccounts.length > 0 && (
+              <>
+                <div className="metric-label" style={{ marginBottom: 6 }}>快捷登录（本机凭证）</div>
+                <div className="login-accounts">
+                  {node.loginAccounts.map((acc: LoginAccount) => (
+                    <div key={acc.uin} className="quick-account">
+                      <span className="avatar-md">{(acc.nick || acc.uin).match(/[A-Za-z0-9]/)?.[0]?.toUpperCase() || 'Q'}</span>
+                      <div className="row-main">
+                        <div className="row-name-line">
+                          <span className="truncate">{acc.nick || acc.uin}</span>
+                          <span className="row-sub">{acc.displayAccount || acc.uin}</span>
+                        </div>
                       </div>
+                      <mdui-button variant="outlined" disabled={busy} onClick={() => run('quick_login', { uin: acc.uin })}>
+                        登录
+                      </mdui-button>
                     </div>
-                    <mdui-button variant="outlined" disabled={busy} onClick={() => run('quick_login', { uin: acc.uin })}>
-                      登录
-                    </mdui-button>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
+                  ))}
+                </div>
+              </>
+            )}
 
-          <div className="metric-label" style={{ marginBottom: 6 }}>账号密码登录</div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input
-              className="field mono"
-              style={{ flex: '1 1 120px', minWidth: 120 }}
-              placeholder="QQ 号"
-              value={accountUin}
-              onChange={(e) => setAccountUin(e.target.value)}
-              inputMode="numeric"
-            />
-            <input
-              className="field mono"
-              style={{ flex: '1 1 120px', minWidth: 120 }}
-              type="password"
-              placeholder="密码"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') submitPassword() }}
-            />
-            <mdui-button variant="filled" disabled={busy} onClick={submitPassword}>
-              {busy ? '提交中' : '登录'}
-            </mdui-button>
+            <div className="metric-label" style={{ marginBottom: 6 }}>账号密码登录</div>
+            <div className="pwd-row">
+              <input
+                className="field mono"
+                style={{ flex: '1 1 120px', minWidth: 120 }}
+                placeholder="QQ 号"
+                value={accountUin}
+                onChange={(e) => setAccountUin(e.target.value)}
+                inputMode="numeric"
+              />
+              <input
+                className="field mono"
+                style={{ flex: '1 1 120px', minWidth: 120 }}
+                type="password"
+                placeholder="密码"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') submitPassword() }}
+              />
+              <mdui-button variant="filled" disabled={busy} onClick={submitPassword}>
+                {busy ? '提交中' : '登录'}
+              </mdui-button>
+            </div>
+
+            {notice && (
+              <div className="row-sub" style={{ marginTop: 10, color: 'var(--dim)' }}>{notice}</div>
+            )}
           </div>
-
-          {notice && (
-            <div className="row-sub" style={{ marginTop: 10, color: 'var(--dim)' }}>{notice}</div>
-          )}
-        </div>
+        )}
       </div>
     </div>
   )
@@ -190,7 +196,14 @@ export default function ProcessPanel({
   const [pwdUin, setPwdUin] = useState('')
   const [pwd, setPwd] = useState('')
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [stage, setStage] = useState<'options' | 'starting' | 'qr' | 'error'>('options')
+  const [launchError, setLaunchError] = useState('')
+  const [launchPid, setLaunchPid] = useState<number | null>(null)
+  const [launchNode, setLaunchNode] = useState<NodeInfo | null>(null)
+  const [qrBusy, setQrBusy] = useState(false)
   const dialogRef = useRef<any>(null)
+  const knownPidsRef = useRef<Set<number>>(new Set())
+  const successTimerRef = useRef<number | null>(null)
 
   const reportBusy = (v: boolean) => {
     setBusy(v)
@@ -201,7 +214,6 @@ export default function ProcessPanel({
     try {
       const [pr, nd] = await Promise.all([getProcesses(), getNodes()])
       const pl = Array.isArray(pr?.processes) ? pr.processes : []
-      // 只保留仍在进程列表里的节点，剔除上次在线、进程已退出的孤儿缓存
       const alivePids = new Set(pl.map((p) => p.pid))
       const nl = (Array.isArray(nd?.nodes) ? nd.nodes : []).filter((n) => alivePids.has(n.pid))
       setProcs(pl)
@@ -209,7 +221,7 @@ export default function ProcessPanel({
       writeCache('processes.v1', pl)
       writeCache('nodes.v1', nl)
     } catch {
-      // 枚举接口慢或暂时不可用时沿用现有展示，不把未接入进程误标成已接入
+      // 枚举慢或暂时不可用时沿用现有列表，避免把未接入进程误标成已接入。
     } finally {
       setLoading(false)
     }
@@ -229,24 +241,129 @@ export default function ProcessPanel({
   }, [load])
 
   useEffect(() => {
+    if (!dialogOpen || (stage !== 'starting' && stage !== 'qr')) return
+    const timer = window.setInterval(load, 1800)
+    return () => window.clearInterval(timer)
+  }, [dialogOpen, stage, load])
+
+  useEffect(() => {
     const el = dialogRef.current
     if (!el) return
-    const onClosed = () => setDialogOpen(false)
+    const onClosed = () => {
+      setDialogOpen(false)
+      setStage('options')
+      setLaunchError('')
+      setLaunchPid(null)
+      setLaunchNode(null)
+      setQrBusy(false)
+      if (successTimerRef.current != null) {
+        window.clearTimeout(successTimerRef.current)
+        successTimerRef.current = null
+      }
+    }
     el.addEventListener('closed', onClosed)
     return () => el.removeEventListener('closed', onClosed)
   }, [])
 
-  const onLaunch = async (m: LaunchMode) => {
+  useEffect(() => {
+    return () => {
+      if (successTimerRef.current != null) window.clearTimeout(successTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!dialogOpen || (stage !== 'starting' && stage !== 'qr')) return
+
+    const loginPhase = (phase: string) =>
+      ['waiting_qrcode', 'scanned', 'failed', 'choose_account', 'quick_logging', 'password_logging'].includes(phase)
+    const newPids = new Set(
+      procs.filter((p) => !knownPidsRef.current.has(p.pid)).map((p) => p.pid),
+    )
+
+    let node: NodeInfo | undefined
+    if (launchPid != null) node = nodes.find((n) => n.pid === launchPid)
+    if (!node) {
+      node = nodes.find((n) => newPids.has(n.pid) && n.headless !== false && (n.reachable || !!n.qr || loginPhase(n.phase)))
+        || nodes.find((n) => newPids.has(n.pid))
+    }
+    if (!node) return
+
+    if (node.pid !== launchPid) setLaunchPid(node.pid)
+    setLaunchNode(node)
+
+    if (node.online || node.phase === 'succeed') {
+      setStage('qr')
+      if (successTimerRef.current == null) {
+        successTimerRef.current = window.setTimeout(() => setDialogOpen(false), 1200)
+      }
+    } else if (node.reachable || node.phase) {
+      setStage('qr')
+    }
+  }, [dialogOpen, stage, procs, nodes, launchPid])
+
+  const resetLaunchState = () => {
+    setStage('options')
+    setLaunchError('')
+    setLaunchPid(null)
+    setLaunchNode(null)
+    setQrBusy(false)
+    if (successTimerRef.current != null) {
+      window.clearTimeout(successTimerRef.current)
+      successTimerRef.current = null
+    }
+  }
+
+  const openLaunchDialog = () => {
+    setMode('headless')
+    setLoginMethod('qr')
+    setPwdUin('')
+    setPwd('')
+    resetLaunchState()
+    setDialogOpen(true)
+  }
+
+  const startHeadless = async () => {
+    if (busy) return
+    knownPidsRef.current = new Set(procs.map((p) => p.pid))
+    resetLaunchState()
+    setStage('starting')
+    setDialogOpen(true)
     reportBusy(true)
-    const opts = m === 'headless'
-      ? {
-          loginMethod,
-          ...(loginMethod === 'password' ? { uin: pwdUin.trim(), password: pwd } : {}),
-        }
-      : {}
-    await launchQq(m, opts)
-    setTimeout(load, 1600)
-    reportBusy(false)
+    try {
+      const r = await launchQq('headless', { loginMethod: 'qr' })
+      if (!r?.ok) throw new Error(r?.error || '启动失败')
+      load()
+    } catch (e) {
+      setLaunchError(e instanceof Error ? e.message : String(e))
+      setStage('error')
+    } finally {
+      reportBusy(false)
+    }
+  }
+
+  const startHeaded = async () => {
+    setDialogOpen(false)
+    reportBusy(true)
+    try {
+      await launchQq('headed', {})
+      window.setTimeout(load, 1600)
+    } finally {
+      reportBusy(false)
+    }
+  }
+
+  const refreshLaunchQr = async () => {
+    if (!launchNode || qrBusy) return
+    setQrBusy(true)
+    setLaunchError('')
+    try {
+      await bridge('refresh_qr', {}, launchNode.pid)
+      window.setTimeout(load, 1200)
+    } catch (e) {
+      setLaunchError('刷新二维码失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setQrBusy(false)
+    }
   }
 
   const run = async (pid: number, fn: (pid: number) => Promise<any>) => {
@@ -261,6 +378,7 @@ export default function ProcessPanel({
   }
 
   return (
+    <>
     <Section
       title="进程注入"
       desc="注入后已登录账号自动接入 OneBot；单进程只加载一个 DLL，改脚本需重载该实例。"
@@ -271,7 +389,7 @@ export default function ProcessPanel({
             <RefreshIcon />
             刷新
           </mdui-button>
-          <mdui-button variant="filled" onClick={() => { setMode('headless'); setLoginMethod('qr'); setPwdUin(''); setPwd(''); setDialogOpen(true); }} disabled={busy}>
+          <mdui-button variant="filled" onClick={openLaunchDialog} disabled={busy}>
             启动 QQ
           </mdui-button>
         </>
@@ -363,99 +481,163 @@ export default function ProcessPanel({
       )}
 
       {result && (
-        <div className="inset-panel" style={{ borderTop: '1px solid var(--line)', padding: '12px 16px' }}>
+        <div className="result-panel">
           <div className="metric-label" style={{ marginBottom: 6 }}>注入输出</div>
-          <pre className="mono" style={{ maxHeight: 224, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 11, lineHeight: 1.7, color: 'var(--dim)' }}>
+          <pre className="result-pre mono">
             {result}
           </pre>
         </div>
       )}
+    </Section>
 
+    {createPortal(
       <mdui-dialog
         ref={dialogRef}
         open={dialogOpen}
-        headline="启动 QQ"
-        description="选择启动方式；无头模式在拉起前完成注入，并隐藏主窗口、任务栏与托盘"
+        headline={
+          stage === 'starting' ? '正在启动无头 QQ'
+            : stage === 'qr' ? '扫码登录'
+              : stage === 'error' ? '启动失败'
+                : '启动 QQ'
+        }
+        description={
+          stage === 'options'
+            ? '选择启动方式；无头模式在拉起前完成注入，并隐藏主窗口、任务栏与托盘'
+            : stage === 'starting'
+              ? '正在拉起进程并等待桥接入，出现二维码后可直接扫码。'
+              : stage === 'qr' && launchNode
+                ? phaseText(launchNode.phase)
+                : undefined
+        }
         closeOnEsc
         closeOnOverlayClick
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '2px 0' }}>
-          {MODES.map((m) => {
-            const active = mode === m.key
-            return (
-              <button
-                key={m.key}
-                onClick={() => setMode(m.key)}
-                style={{
-                  border: `1px solid ${active ? 'var(--primary, #6750a4)' : 'var(--line, rgba(127,127,127,.3))'}`,
-                  background: active ? 'var(--primary-container, rgba(103,80,164,.12))' : 'transparent',
-                  borderRadius: 14,
-                  padding: '12px 14px',
-                  textAlign: 'left',
-                  cursor: 'pointer',
+        {stage === 'options' && (
+          <div className="dialog-body">
+            {MODES.map((m) => {
+              const active = mode === m.key
+              return (
+                <button
+                  key={m.key}
+                  type="button"
+                  onClick={() => {
+                    if (m.key === 'headless') {
+                      void startHeadless()
+                      return
+                    }
+                    setMode(m.key)
+                  }}
+                  className={`option-card ${active ? 'active' : ''}`}
+                >
+                  <div className="option-card-title">{m.title}</div>
+                  <div className="option-card-desc">{m.desc}</div>
+                </button>
+              )
+            })}
+
+            {ALTERNATE_LOGIN_ENABLED && mode === 'headless' && (
+              <>
+                <div className="metric-label" style={{ marginTop: 4 }}>登录方式</div>
+                {LOGIN_METHODS.map((lm) => {
+                  const active = loginMethod === lm.key
+                  return (
+                    <button
+                      key={lm.key}
+                      type="button"
+                      onClick={() => setLoginMethod(lm.key)}
+                      className={`option-card ${active ? 'active' : ''}`}
+                    >
+                      <div className="option-card-title">{lm.title}</div>
+                      <div className="option-card-desc">{lm.desc}</div>
+                    </button>
+                  )
+                })}
+                {loginMethod === 'password' && (
+                  <div className="pwd-row">
+                    <input
+                      className="field mono"
+                      style={{ flex: '1 1 120px', minWidth: 120 }}
+                      placeholder="QQ 号"
+                      value={pwdUin}
+                      onChange={(e) => setPwdUin(e.target.value)}
+                      inputMode="numeric"
+                    />
+                    <input
+                      className="field mono"
+                      style={{ flex: '1 1 120px', minWidth: 120 }}
+                      type="password"
+                      placeholder="密码"
+                      value={pwd}
+                      onChange={(e) => setPwd(e.target.value)}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {stage === 'starting' && (
+          <div className="launch-status">
+            <mdui-circular-progress />
+            <span>正在启动并等待二维码，首次拉起可能需要一些时间…</span>
+          </div>
+        )}
+
+        {stage === 'qr' && launchNode && (
+          <div className="launch-qr">
+            {qrDataUrl(launchNode.qr) ? (
+              <img className="launch-qr-img" src={qrDataUrl(launchNode.qr)} alt="登录二维码" />
+            ) : (
+              <div className="launch-qr-img launch-qr-placeholder">
+                <mdui-circular-progress />
+              </div>
+            )}
+            <div className="launch-qr-phase">{phaseText(launchNode.phase)}</div>
+            {launchError && <div className="launch-qr-error">{launchError}</div>}
+            <mdui-button variant="outlined" disabled={qrBusy} onClick={refreshLaunchQr}>
+              {qrBusy ? '刷新中' : '刷新二维码'}
+            </mdui-button>
+            <div className="launch-qr-tip">使用手机 QQ 扫码并确认登录；关闭窗口不会结束 QQ 进程。</div>
+          </div>
+        )}
+
+        {stage === 'error' && (
+          <div className="launch-status">
+            <div className="launch-qr-error">{launchError || '启动失败'}</div>
+            <div className="launch-qr-tip">请检查 QQ 路径、注入器或安全软件拦截后重试。</div>
+          </div>
+        )}
+
+        <div slot="action" className="dialog-actions">
+          {stage === 'options' && (
+            <>
+              <mdui-button variant="text" onClick={() => setDialogOpen(false)}>取消</mdui-button>
+              <mdui-button
+                variant="filled"
+                disabled={busy || (mode === 'headless' && loginMethod === 'password' && (!pwdUin.trim() || !pwd))}
+                onClick={() => {
+                  if (mode === 'headless') void startHeadless()
+                  else void startHeaded()
                 }}
               >
-                <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)', marginBottom: 3 }}>{m.title}</div>
-                <div style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.6 }}>{m.desc}</div>
-              </button>
-            )
-          })}
-
-          {mode === 'headless' && (
+                启动
+              </mdui-button>
+            </>
+          )}
+          {(stage === 'starting' || stage === 'qr') && (
+            <mdui-button variant="text" onClick={() => setDialogOpen(false)}>关闭</mdui-button>
+          )}
+          {stage === 'error' && (
             <>
-              <div className="metric-label" style={{ marginTop: 4 }}>登录方式</div>
-              {LOGIN_METHODS.map((lm) => {
-                const active = loginMethod === lm.key
-                return (
-                  <button
-                    key={lm.key}
-                    onClick={() => setLoginMethod(lm.key)}
-                    style={{
-                      border: `1px solid ${active ? 'var(--primary, #6750a4)' : 'var(--line, rgba(127,127,127,.3))'}`,
-                      background: active ? 'var(--primary-container, rgba(103,80,164,.12))' : 'transparent',
-                      borderRadius: 14,
-                      padding: '12px 14px',
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)', marginBottom: 3 }}>{lm.title}</div>
-                    <div style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.6 }}>{lm.desc}</div>
-                  </button>
-                )
-              })}
-              {loginMethod === 'password' && (
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <input
-                    className="field mono"
-                    style={{ flex: '1 1 120px', minWidth: 120 }}
-                    placeholder="QQ 号"
-                    value={pwdUin}
-                    onChange={(e) => setPwdUin(e.target.value)}
-                    inputMode="numeric"
-                  />
-                  <input
-                    className="field mono"
-                    style={{ flex: '1 1 120px', minWidth: 120 }}
-                    type="password"
-                    placeholder="密码"
-                    value={pwd}
-                    onChange={(e) => setPwd(e.target.value)}
-                  />
-                </div>
-              )}
+              <mdui-button variant="text" onClick={resetLaunchState}>返回</mdui-button>
+              <mdui-button variant="filled" onClick={startHeadless}>重试</mdui-button>
             </>
           )}
         </div>
-        <div slot="action" style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          <mdui-button variant="text" onClick={() => setDialogOpen(false)}>取消</mdui-button>
-          <mdui-button
-            variant="filled"
-            disabled={busy || (mode === 'headless' && loginMethod === 'password' && (!pwdUin.trim() || !pwd))}
-            onClick={() => { setDialogOpen(false); onLaunch(mode) }}
-          >启动</mdui-button>
-        </div>
-      </mdui-dialog>
-    </Section>
+      </mdui-dialog>,
+      document.body,
+    )}
+    </>
   )
 }
