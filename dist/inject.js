@@ -1,4 +1,4 @@
-// LuminaBot 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
+// NebulaCore 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
 // 编译成 CommonJS JS 供 QQ 内置 Node 加载。
 const http = require("http");
 const net = require("net");
@@ -38,6 +38,52 @@ const log = (s) => {
 function parseJsonSafe(text) {
     const safe = String(text).replace(/"(message_id|message_seq|id|reply_msg_id|msg_id)"\s*:\s*(\d{15,})/g, '"$1":"$2"');
     return JSON.parse(safe);
+}
+function errorText(value) {
+    if (!value)
+        return '';
+    if (typeof value === 'string')
+        return value.split('\n')[0].trim();
+    if (typeof value === 'object') {
+        const v = value;
+        return errorText(v.message || v.errMsg || v.error || v.stack);
+    }
+    return String(value);
+}
+function asRecord(value) {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? value
+        : null;
+}
+// 部分桥 handler 会把内核失败包在 data 里返回；统一识别，避免 OneBot 外层仍报 retcode=0。
+function actionFailureMessage(data) {
+    const d = asRecord(data);
+    if (!d)
+        return null;
+    const response = asRecord(d.response);
+    const meta = asRecord(d.meta) || asRecord(response?.meta);
+    const payload = asRecord(d.payload) || asRecord(response?.payload);
+    if (d.timeout === true || response?.timeout === true) {
+        return 'QQ kernel RPC timeout';
+    }
+    if (meta?.promiseStatue === 'fail') {
+        return errorText(payload) || 'QQ kernel call failed';
+    }
+    if (payload) {
+        if (typeof payload.result === 'number' && payload.result !== 0) {
+            return `QQ kernel result=${payload.result}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+        }
+        if (typeof payload.errCode === 'number' && payload.errCode !== 0) {
+            return `QQ kernel errCode=${payload.errCode}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+        }
+    }
+    if (d.ok === false) {
+        return errorText(d.error || d.message || d.errMsg) || 'action returned ok=false';
+    }
+    if (d.status === 'failed') {
+        return errorText(d.message || d.error) || 'action returned failed';
+    }
+    return null;
 }
 function acceptKey(key) {
     return crypto.createHash('sha1').update(key + MAGIC).digest('base64');
@@ -133,6 +179,8 @@ class OneBotServer {
     hideMainWindow = false;
     hideTray = false;
     headless = false;
+    // 自定义内容节点的合并转发中转账号（QQ号或 uid）：中间记录会先发到该私聊再撤回，避免污染目标会话
+    forwardRelay = '';
     constructor(opts = {}) {
         this.port = opts.port || 8899;
         this.token = opts.token || '';
@@ -171,10 +219,13 @@ class OneBotServer {
         if (event.meta_event_type !== 'heartbeat')
             log('broadcast ' + text.slice(0, 200));
     }
-    reply(ws, echo, data, status = 'ok', retcode = 0) {
+    reply(ws, echo, data, status = 'ok', retcode = 0, message = '') {
         const masked = ws === this.reverse; // 反向 WS：客户端→服务端帧必须掩码
         try {
-            ws.write(encodeText(JSON.stringify({ status, retcode, data, echo }), masked));
+            const envelope = { status, retcode, data, echo };
+            if (message)
+                envelope.message = message;
+            ws.write(encodeText(JSON.stringify(envelope), masked));
         }
         catch {
             /* ignore */
@@ -184,15 +235,19 @@ class OneBotServer {
         const { action, params = {}, echo } = payload;
         const h = this.actions.get(action);
         if (!h) {
-            return this.reply(ws, echo, { message: 'unknown action' }, 'failed', 1404);
+            return this.reply(ws, echo, null, 'failed', 1404, 'unknown action');
         }
         try {
             const data = await h(params);
-            this.reply(ws, echo, data);
+            const failure = actionFailureMessage(data);
+            if (failure)
+                this.reply(ws, echo, data, 'failed', 1200, failure);
+            else
+                this.reply(ws, echo, data);
         }
         catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
-            this.reply(ws, echo, { message: msg }, 'failed', 1200);
+            this.reply(ws, echo, null, 'failed', 1200, msg);
         }
     }
     scheduleReconnect() {
@@ -345,20 +400,26 @@ class OneBotServer {
                     const params = (p.params || {});
                     const h = this.actions.get(action);
                     if (!h) {
-                        return res.end(JSON.stringify({ status: 'failed', retcode: 1404, data: { message: 'unknown action' }, echo: p.echo }));
+                        return res.end(JSON.stringify({ status: 'failed', retcode: 1404, message: 'unknown action', data: null, echo: p.echo }));
                     }
                     try {
                         const data = await h(params);
-                        res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+                        const failure = actionFailureMessage(data);
+                        if (failure) {
+                            res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: failure, data, echo: p.echo }));
+                        }
+                        else {
+                            res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+                        }
                     }
                     catch (e) {
                         const msg = e instanceof Error ? e.message : String(e);
-                        res.end(JSON.stringify({ status: 'failed', retcode: 1200, data: { message: msg }, echo: p.echo }));
+                        res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: msg, data: null, echo: p.echo }));
                     }
                 });
                 return;
             }
-            res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'luminabot-selfmade', port: this.port } }));
+            res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'nebulacore-selfmade', port: this.port } }));
         });
         server.on('upgrade', (req, socket) => {
             const key = req.headers['sec-websocket-key'];
@@ -483,6 +544,8 @@ class OneBotServer {
             this.hideTray = !!cfg.hideTray;
         if (cfg.headless !== undefined)
             this.headless = !!cfg.headless;
+        if (cfg.forwardRelay !== undefined)
+            this.forwardRelay = String(cfg.forwardRelay || '').trim();
         // 未传反向字段时保留当前连接
         if (cfg.reverseEnabled !== undefined || cfg.reverseWsUrl !== undefined) {
             let url;
@@ -520,6 +583,7 @@ class OneBotServer {
             hideMainWindow: this.hideMainWindow,
             hideTray: this.hideTray,
             headless: this.headless,
+            forwardRelay: this.forwardRelay,
             clients: this.clients.size,
             port: this.port,
         };
@@ -591,8 +655,8 @@ const os = require("os");
 const server_1 = { OneBotServer: __OneBot };
 // 桥注入启动时刻（eval 时打点）；运行时间按桥自身算，不含 QQ 进程存活时长
 const injectBootAt = Date.now();
-// 项目名与版本号，#LB 卡片/版本接口/帮助文本统一取这里
-const BOT_NAME = 'LuminaBot';
+// 项目名与版本号，#NC 卡片/版本接口/帮助文本统一取这里
+const BOT_NAME = 'NebulaCore';
 const BOT_VERSION = '0.0.2-beta';
 const G = globalThis;
 // ---------- 账号身份识别工具 ----------
@@ -1077,7 +1141,7 @@ function deep(v, depth = 0, seen = new WeakSet(), max = 3) {
     return out;
 }
 // 把 Buffer/Uint8Array 转成 {__b64, __len} 快照，防大二进制被深拷贝破坏
-function collectBuffers(obj, depth = 0, seen = new WeakSet()) {
+function collectBuffers(obj, depth = 0, seen = new WeakSet(), maxDepth = 4) {
     if (obj === null || obj === undefined)
         return obj;
     if (Buffer.isBuffer(obj))
@@ -1089,7 +1153,7 @@ function collectBuffers(obj, depth = 0, seen = new WeakSet()) {
     if (seen.has(obj))
         return '[circular]';
     seen.add(obj);
-    if (depth > 4)
+    if (depth > maxDepth)
         return '[obj]';
     const out = {};
     let keys = [];
@@ -1107,7 +1171,7 @@ function collectBuffers(obj, depth = 0, seen = new WeakSet()) {
         catch {
             continue;
         }
-        out[k] = collectBuffers(val, depth + 1, seen);
+        out[k] = collectBuffers(val, depth + 1, seen, maxDepth);
     }
     return out;
 }
@@ -1183,6 +1247,7 @@ const NODE_CONFIG_DEFAULTS = {
     heartbeatMs: 10000,
     hideMainWindow: false,
     hideTray: false,
+    forwardRelay: '',
 };
 function readNodeConfigFile(uin) {
     const out = { ...NODE_CONFIG_DEFAULTS };
@@ -1337,6 +1402,14 @@ function watchSend(ch, meta, payload) {
                     if (mi.nick)
                         ob.nickname = mi.nick;
                 }
+            }
+        }
+        catch { /* ignore */ }
+        // SSO 回包专用观测：任何包含 sso 字样的主进程→渲染层推送都落盘（调试 sendSsoCmdReqByContend 用）
+        try {
+            const ssoSnap = JSON.stringify(deep(cmd && cmd.payload !== undefined ? cmd.payload : cmd, 0, new WeakSet(), 4));
+            if (/sso/i.test(nm) || /sso/i.test(ssoSnap)) {
+                w('sso.log', ch + ' | ' + nm + ' | meta=' + JSON.stringify(deep(meta, 0, new WeakSet(), 3)).slice(0, 600) + ' | payload=' + String(ssoSnap).slice(0, 6000));
             }
         }
         catch { /* ignore */ }
@@ -1955,6 +2028,7 @@ const HELP_ACTIONS = [
     { action: 'get_stranger_info', desc: '陌生人资料（好友/群成员缓存）', params: { user_id: 'QQ 号或 uid' } },
     { action: 'get_friend_list', desc: '好友列表', params: {} },
     { action: 'get_msg', desc: '按 message_id 取回缓存消息（引用回复用）', params: { message_id: '消息 ID' } },
+    { action: 'get_forward_msg', desc: '读取合并转发（合并聊天记录）内容：传 forward 段的 id，或外层消息的 message_id', params: { message_id: '合并转发 forward 段 id 或外层消息 message_id' } },
     { action: 'delete_msg', desc: '撤回近期缓存内的消息（message_id 需在消息缓存中；撤回结果以内核回包为准）', params: { message_id: '消息 ID' } },
     { action: 'mark_msg_as_read', desc: '标记会话已读（传 group_id/user_id，或缓存内 message_id）', params: { group_id: '群号', user_id: 'QQ 号或 uid', message_id: '可选消息 ID' } },
     { action: 'mark_group_msg_as_read', desc: '标记群会话已读', params: { group_id: '群号' } },
@@ -1970,6 +2044,11 @@ const HELP_ACTIONS = [
     { action: 'send_group_msg', desc: '发送群消息', params: { group_id: '群号', message: '文本/消息段' } },
     { action: 'send_private_msg', desc: '发送私聊消息（好友可传 user_id=uin，或 peerUid）', params: { user_id: '好友 QQ 号（或 peerUid）', message: '文本/消息段' } },
     { action: 'send_msg', desc: '按 message_type 分发到群/私聊发送', params: { message_type: 'group|private', group_id: '群号', user_id: 'QQ 号或 uid', message: '文本/消息段' } },
+    { action: 'send_group_forward_msg', desc: '发送群合并转发（合并聊天记录）：支持引用真实消息（data.id）或自定义内容节点（data.content，name/uin 仅占位，展示为当前账号）', params: { group_id: '群号', messages: 'node 数组：[{"type":"node","data":{"id":"消息ID"}}] 或 [{"type":"node","data":{"name":"昵称","uin":"QQ号","content":"文本或消息段数组"}}]', message_ids: '可选：消息 ID 列表（数组或换行/逗号分隔的字符串）', src_group_id: '可选：消息所在来源群（跨群转发时传）', relay_user_id: '可选：自定义节点的中转账号 QQ 号（也可在节点配置 forwardRelay 里设）' } },
+    { action: 'send_private_forward_msg', desc: '发送私聊合并转发（合并聊天记录）：支持引用真实消息或自定义内容节点', params: { user_id: 'QQ 号或 peerUid', messages: 'node 数组：[{"type":"node","data":{"id":"消息ID"}}] 或 [{"type":"node","data":{"name":"昵称","uin":"QQ号","content":"文本或消息段数组"}}]', message_ids: '可选：消息 ID 列表', src_group_id: '可选：消息所在来源群', relay_user_id: '可选：自定义节点的中转账号 QQ 号' } },
+    { action: 'send_forward_msg', desc: '按 message_type 分发到群/私聊的合并转发（支持引用真实消息或自定义内容节点）', params: { message_type: 'group|private', group_id: '群号', user_id: 'QQ 号或 uid', messages: 'node 数组', message_ids: '可选：消息 ID 列表', src_group_id: '可选：来源群' } },
+    { action: 'forward_group_single_msg', desc: '转发单条消息到群（等效合并转发 1 条）', params: { group_id: '群号', message_id: '要转发的消息 ID', src_group_id: '可选：消息所在来源群' } },
+    { action: 'forward_friend_single_msg', desc: '转发单条消息到好友（等效合并转发 1 条）', params: { user_id: 'QQ 号或 peerUid', message_id: '要转发的消息 ID', src_group_id: '可选：消息所在来源群' } },
     { action: 'poke', desc: '戳一戳某人（群传 group_id+user_id；私聊传 user_id）；别名 send_poke / friend_poke / group_poke', params: { group_id: '群号（私聊省略）', user_id: '目标 QQ 号或 uid' } },
     { action: 'resolve_contact', desc: 'uid/uin 双向解析（好友缓存）', params: { user_id: 'QQ 号或 uid' } },
     { action: 'set_group_add_request', desc: '接受/拒绝群入群或邀请请求', params: { flag: '请求标识', approve: 'true/false', reason: '可选备注' } },
@@ -2476,7 +2555,222 @@ ob.on('raw_rpc', async (p) => {
         return { ok: false, error: 'need cmd' };
     const payload = p && p.payload !== undefined ? p.payload : [];
     const r = await rpcCmd(cmd, payload, p && p.opts ? p.opts : {});
-    return { ok: true, cmd, payload, result: collectBuffers(r) };
+    const md = p && p.maxDepth != null ? Math.max(1, Math.min(20, Number(p.maxDepth))) : 4;
+    return { ok: true, cmd, payload, result: collectBuffers(r, 0, new WeakSet(), md) };
+});
+// 调试口：直发原始 SSO 包（sendSsoCmdReqByContend），用于探测多消息上传/下载协议
+// params: { ssoCmd, contentB64?, content_utf8?, peerId? }
+ob.on('sso_cmd', async (p) => {
+    const ssoCmd = String((p && (p.ssoCmd || p.sso_cmd || p.cmd)) || '');
+    if (!ssoCmd)
+        return { ok: false, error: 'need ssoCmd' };
+    let content = Buffer.alloc(0);
+    if (p && p.contentB64 != null && String(p.contentB64) !== '')
+        content = Buffer.from(String(p.contentB64), 'base64');
+    else if (p && p.content_b64 != null && String(p.content_b64) !== '')
+        content = Buffer.from(String(p.content_b64), 'base64');
+    else if (p && p.content_utf8 != null)
+        content = Buffer.from(String(p.content_utf8), 'utf8');
+    else if (p && p.contentHex)
+        content = Buffer.from(String(p.contentHex), 'hex');
+    const r = await rpcCmd('nodeIKernelMsgService/sendSsoCmdReqByContend', [{ ssoCmd, content }], { peerId: (p && p.peerId) || mainPeer() || 2, timeoutMs: Number((p && p.timeoutMs) || 30000), cmdType: (p && p.cmdType) || undefined, eventName: (p && p.eventName) || undefined });
+    w('action.log', 'sso_cmd ' + ssoCmd + ' len=' + content.length + ' <- ' + safeJson(r, 800));
+    return { ok: true, ssoCmd, sentLen: content.length, result: collectBuffers(r, 0, new WeakSet(), 8) };
+});
+// 调试口：直接调用已截获的原生 NodeIKernelMsgService 实例（绕开 RM_IPCFROM_RENDERER 胶水）
+// params: { method?: 'sendSsoCmdReqByContend', ssoCmd, contentB64, timeoutMs? }
+ob.on('msg_service_direct', async (p) => {
+    const method = String((p && p.method) || 'sendSsoCmdReqByContend');
+    let ms = G.__msgServiceInstance;
+    if (!ms) {
+        try {
+            const w = require('../wrapper.node');
+            const S = w.NodeIQQNTWrapperSession;
+            const s = S && typeof S.getNTWrapperSession === 'function' ? S.getNTWrapperSession('nt_1') : null;
+            ms = s && typeof s.getMsgService === 'function' ? s.getMsgService() : null;
+            if (ms)
+                G.__msgServiceInstance = ms;
+        }
+        catch { /* ignore */ }
+    }
+    if (!ms)
+        return { ok: false, error: 'no msgService instance captured yet', svcCacheKeys: Object.keys(G.__svcCache || {}) };
+    if (method === 'sendSsoCmdReqByContend') {
+        const ssoCmd = String((p && (p.ssoCmd || p.sso_cmd || p.cmd)) || '');
+        if (!ssoCmd)
+            return { ok: false, error: 'need ssoCmd' };
+        const content = Buffer.from(String((p && p.contentB64) || ''), 'base64');
+        const timeoutMs = Number((p && p.timeoutMs) || 15000);
+        let timer = null;
+        const timeoutP = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), timeoutMs); });
+        try {
+            const r = await Promise.race([Promise.resolve(ms.sendSsoCmdReqByContend(ssoCmd, content)), timeoutP]);
+            if (timer)
+                clearTimeout(timer);
+            w('action.log', 'direct sso ' + ssoCmd + ' len=' + content.length + ' <- ' + safeJson(r, 1200));
+            const rspBuf = r && Buffer.isBuffer(r.rspbuffer) ? r.rspbuffer : null;
+            return { ok: true, direct: true, timeout: !!(r && r.__timeout), result: collectBuffers(r, 0, new WeakSet(), 8), rawKeys: r && typeof r === 'object' ? Object.keys(r) : [], rspBufferB64: rspBuf ? rspBuf.toString('base64') : null, rspBufferLen: rspBuf ? rspBuf.length : 0, rspIsBuffer: !!(r && Buffer.isBuffer(r.rsp)), rspbufferIsBuffer: !!rspBuf };
+        }
+        catch (e) {
+            if (timer)
+                clearTimeout(timer);
+            const msg = String((e && e.message) || e);
+            w('action.log', 'direct sso threw: ' + msg);
+            return { ok: false, error: msg };
+        }
+    }
+    return { ok: false, error: 'unknown method: ' + method };
+});
+// 调试口：直接调用真实 nt_1 session 的 msgService 任意方法（JSON 参数，只读/构造类接口探测用）
+ob.on('msg_call', async (p) => {
+    try {
+        const wr = require('../wrapper.node');
+        const S = wr.NodeIQQNTWrapperSession;
+        const s = S && typeof S.getNTWrapperSession === 'function' ? S.getNTWrapperSession('nt_1') : null;
+        const ms = s && typeof s.getMsgService === 'function' ? s.getMsgService() : null;
+        if (!ms)
+            return { ok: false, error: 'no nt_1 msgService' };
+        const method = String((p && p.method) || '');
+        if (!method || typeof ms[method] !== 'function')
+            return { ok: false, error: 'no such method: ' + method };
+        const args = Array.isArray(p && p.args) ? p.args : [];
+        let timer = null;
+        const r = await Promise.race([
+            Promise.resolve(ms[method](...args)),
+            new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), Number((p && p.timeoutMs) || 8000)); }),
+        ]);
+        if (timer)
+            clearTimeout(timer);
+        w('action.log', 'msg_call ' + method + ' args=' + safeJson(args, 800) + ' <- ' + safeJson(r, 1600));
+        return { ok: true, result: collectBuffers(r, 0, new WeakSet(), 8), type: typeof r };
+    }
+    catch (e) {
+        const msg = String((e && e.message) || e);
+        w('action.log', 'msg_call threw: ' + msg);
+        return { ok: false, error: msg, stack: String((e && e.stack) || '').slice(0, 1500) };
+    }
+});
+// 调试口：用通用 Proxy 当参数调用内核方法，记录原生绑定实际访问的属性名（用于逆向接口参数结构）
+ob.on('msg_call_proxy', async (p) => {
+    const access = [];
+    const makeAny = (path) => {
+        const fn = function () { return makeAny(path + '()'); };
+        const px = new Proxy(fn, {
+            get(_t, k) {
+                if (k === Symbol.toPrimitive)
+                    return (h) => (h === 'number' ? 0 : '');
+                if (k === 'then' || k === 'toJSON' || k === 'valueOf' || k === 'toString')
+                    return undefined;
+                if (k === Symbol.iterator)
+                    return undefined;
+                if (typeof k === 'string') {
+                    access.push(path + '.' + k);
+                    return makeAny(path + '.' + k);
+                }
+                return undefined;
+            },
+            apply() { access.push(path + '()'); return makeAny(path + '()'); },
+            construct() { access.push(path + ' new'); return makeAny(path + ' new'); },
+            ownKeys() { access.push(path + ' [ownKeys]'); return []; },
+            getOwnPropertyDescriptor() { return { configurable: true, enumerable: true, writable: true, value: px }; },
+        });
+        return px;
+    };
+    try {
+        const wr = require('../wrapper.node');
+        const S = wr.NodeIQQNTWrapperSession;
+        const s = S && typeof S.getNTWrapperSession === 'function' ? S.getNTWrapperSession('nt_1') : null;
+        const ms = s && typeof s.getMsgService === 'function' ? s.getMsgService() : null;
+        if (!ms)
+            return { ok: false, error: 'no nt_1 msgService' };
+        const method = String((p && p.method) || '');
+        if (!method || typeof ms[method] !== 'function')
+            return { ok: false, error: 'no such method: ' + method };
+        const nArgs = Number((p && p.argc) || 1);
+        const args = [];
+        for (let i = 0; i < nArgs; i++)
+            args.push(makeAny('arg' + i));
+        let out = null;
+        let err = '';
+        try {
+            out = await Promise.race([Promise.resolve(ms[method](...args)), new Promise((r) => setTimeout(() => r({ __timeout: true }), Number((p && p.timeoutMs) || 3000)))]);
+        }
+        catch (e) {
+            err = String((e && e.stack) || (e && e.message) || e).slice(0, 800);
+        }
+        const res = { ok: !err, error: err, access: Array.from(new Set(access)), result: out ? collectBuffers(out, 0, new WeakSet(), 5) : null };
+        w('action.log', 'msg_call_proxy ' + method + ' ' + safeJson(res, 2000));
+        return res;
+    }
+    catch (e) {
+        return { ok: false, error: String((e && e.stack) || e), access: Array.from(new Set(access)) };
+    }
+});
+// 调试口：尝试按 NapCat 的方式用 sessionId（nt_1 等）从本进程 wrapper.node 取真实 session/msgService
+ob.on('session_probe', async () => {
+    const out = { ok: true };
+    try {
+        const w = require('../wrapper.node');
+        const S = w.NodeIQQNTWrapperSession;
+        out.staticKeys = S ? Object.getOwnPropertyNames(S) : [];
+        out.staticSig = {};
+        if (S) {
+            for (const k of out.staticKeys) {
+                try {
+                    if (typeof S[k] === 'function')
+                        out.staticSig[k] = S[k].length;
+                }
+                catch { /* ignore */ }
+            }
+        }
+        const tryId = (id, key) => {
+            const o = {};
+            try {
+                const s = S && typeof S.getNTWrapperSession === 'function' ? S.getNTWrapperSession(id) : null;
+                o.got = !!s;
+                if (s) {
+                    try {
+                        o.sessionId = typeof s.getSessionId === 'function' ? String(s.getSessionId()) : '(no getSessionId)';
+                    }
+                    catch (e) {
+                        o.sessionIdErr = String(e && e.message || e);
+                    }
+                    try {
+                        const ms = typeof s.getMsgService === 'function' ? s.getMsgService() : null;
+                        o.hasMsgService = !!ms;
+                        if (ms) {
+                            o.msgServiceCtor = ms.constructor && ms.constructor.name;
+                            o.hasSendSso = typeof ms.sendSsoCmdReqByContend === 'function';
+                            if (typeof ms.sendSsoCmdReqByContend === 'function')
+                                o.sendSsoLen = ms.sendSsoCmdReqByContend.length;
+                        }
+                    }
+                    catch (e) {
+                        o.msgServiceErr = String(e && e.message || e);
+                    }
+                }
+            }
+            catch (e) {
+                o.err = String(e && e.message || e);
+            }
+            out[key] = o;
+        };
+        tryId('nt_1', 'nt_1');
+        tryId('nt_0', 'nt_0');
+        tryId('1', 'id_1');
+        try {
+            const c = G.__ntSession;
+            out.cached = c ? { sessionId: typeof c.getSessionId === 'function' ? String(c.getSessionId()) : '?' } : null;
+        }
+        catch (e) {
+            out.cachedErr = String(e && e.message || e);
+        }
+    }
+    catch (e) {
+        out.fatal = String(e && e.message || e);
+    }
+    w('action.log', 'session_probe ' + safeJson(out, 2500));
+    return out;
 });
 // 调试口：枚举 session / msgService 原型上的方法名，定位历史消息等内核接口
 ob.on('service_dump', async () => {
@@ -2617,6 +2911,121 @@ ob.on('service_dump', async () => {
     }
     catch { /* ignore */ }
     return out;
+});
+// 只读探查：打印内核服务方法 / 会话方法的 JS 源码（Function.prototype.toString），用于逆向新接口的入参结构
+ob.on('fn_src', async (p) => {
+    const names = Array.isArray(p && p.names) ? p.names.map((x) => String(x)) : [];
+    const svcKey = String((p && p.svc) || 'msg');
+    const resolved = probeResolveSession();
+    const s = resolved.session;
+    let ei = resolved.engine || G.__engineInstance;
+    if (!ei) {
+        try {
+            const w = require('../wrapper.node');
+            const Eng = w.NodeIQQNTWrapperEngine;
+            if (Eng && typeof Eng.get === 'function')
+                ei = Eng.get();
+        }
+        catch { /* ignore */ }
+    }
+    let svc = null;
+    const getter = 'get' + svcKey.charAt(0).toUpperCase() + svcKey.slice(1) + 'Service';
+    try {
+        if (svcKey === 'session')
+            svc = s;
+        else if (ei && typeof ei[getter] === 'function')
+            svc = ei[getter]();
+        if (!svc && s && typeof s[getter] === 'function')
+            svc = s[getter]();
+    }
+    catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+    }
+    if (!svc)
+        return { ok: false, error: 'service null: ' + getter, hasEngine: !!ei };
+    const own = new Set(svc ? protoMethods(svc) : []);
+    const out = {};
+    for (const n of names) {
+        try {
+            const f = svc ? svc[n] : null;
+            if (typeof f !== 'function') {
+                out[n] = { notFn: typeof f, inProto: own.has(n) };
+                continue;
+            }
+            let src = '';
+            try {
+                src = Function.prototype.toString.call(f);
+            }
+            catch (e) {
+                src = 'toStringErr:' + String((e && e.message) || e);
+            }
+            out[n] = { len: f.length, srcLen: src.length, src: src.slice(0, Number((p && p.max) || 4000)) };
+        }
+        catch (e) {
+            out[n] = { err: String((e && e.message) || e) };
+        }
+    }
+    return { ok: true, svcKey, out };
+});
+// 只读探查：用 Proxy 追踪内核 IPC 胶水层对入参对象的属性读取顺序，逆向未知接口的 DTO 结构
+ob.on('probe_proxy_rpc', async (p) => {
+    const cmd = String((p && p.cmd) || '');
+    if (!cmd)
+        return { ok: false, error: 'need cmd' };
+    const log = [];
+    let budget = Math.max(50, Math.min(4000, Number((p && p.budget) || 400)));
+    const make = (path) => {
+        const target = {};
+        const px = new Proxy(target, {
+            get(t, k) {
+                if (typeof k === 'symbol')
+                    return undefined;
+                const key = String(k);
+                if (key === 'isEvent') {
+                    if (budget-- > 0)
+                        log.push('get ' + path + '.isEvent');
+                    return false;
+                }
+                if (key === 'then')
+                    return undefined;
+                if (key === 'toJSON')
+                    return () => ({ __proxy: true });
+                if (key === 'valueOf')
+                    return () => 0;
+                if (key === 'toString')
+                    return () => '';
+                if (key === 'constructor' || key === 'prototype' || key === 'length' || key === 'name')
+                    return undefined;
+                if (budget-- > 0)
+                    log.push('get ' + path + '.' + key);
+                return make(path + '.' + key);
+            },
+            has(t, k) { if (typeof k !== 'symbol' && budget-- > 0)
+                log.push('has ' + path + '.' + String(k)); return false; },
+            ownKeys(t) { if (budget-- > 0)
+                log.push('ownKeys ' + path); return Reflect.ownKeys(t); },
+            getOwnPropertyDescriptor(t, k) {
+                if (typeof k !== 'symbol' && budget-- > 0)
+                    log.push('gopd ' + path + '.' + String(k));
+                return Reflect.getOwnPropertyDescriptor(t, k);
+            },
+            set(t, k) { if (typeof k !== 'symbol' && budget-- > 0)
+                log.push('set ' + path + '.' + String(k)); return true; },
+        });
+        return px;
+    };
+    const root = make('arg0');
+    const payload = Array.isArray(p && p.payload) && p.payload.length ? p.payload : [root];
+    let r = null;
+    try {
+        r = await rpcCmd(cmd, payload, p && p.opts ? p.opts : {});
+    }
+    catch (e) {
+        return { ok: false, err: String((e && e.message) || e), log };
+    }
+    const pr = r && r.payload ? r.payload : r;
+    const msg = pr ? (pr.stack || pr.message || JSON.stringify(pr).slice(0, 400)) : JSON.stringify(r).slice(0, 400);
+    return { ok: true, cmd, log, err: String(msg || '').split('\n')[0] };
 });
 // 只读探查：读取经 getter 钩子截获的真实 service 实例与会话引用，核对 GroupService 是否可直连（只读枚举，不发请求、不注册 listener）
 ob.on('group_service_probe', async () => {
@@ -3608,6 +4017,45 @@ try {
 catch (e) {
     w('boot.log', 'group proto hook failed: ' + e.message);
 }
+// 直连实例截获（MsgService）：QQ 主进程处理 IPC 时会调用真实的 NodeIKernelMsgService 实例上的方法；
+// 包裹高频方法记下 this，之后可直接调原生实例方法（如 sendSsoCmdReqByContend(cmd, Buffer)），绕开渲染层胶水的参数转换。
+try {
+    const wm = require('../wrapper.node');
+    const MS = wm.NodeIKernelMsgService;
+    const MP = MS && MS.prototype;
+    const probeMsgMethods = [
+        'sendMsg', 'addSendMsg', 'getMsgsByMsgId', 'getMultiMsg', 'recallMsg', 'deleteMsg',
+        'getMsgsBySeqAndCount', 'getAioFirstViewLatestMsgsAndAddActiveChat', 'multiForwardMsgWithComment',
+    ];
+    let hookedMsg = 0;
+    if (MP) {
+        for (const m of probeMsgMethods) {
+            const orig = MP[m];
+            if (typeof orig !== 'function')
+                continue;
+            MP[m] = function () {
+                try {
+                    if (this && this !== MP) {
+                        if (!G.__msgServiceInstance) {
+                            G.__msgServiceInstance = this;
+                            if (!G.__svcCache)
+                                G.__svcCache = {};
+                            G.__svcCache.getMsgService = this;
+                            w('boot.log', 'MSG SERVICE captured via proto ' + m);
+                        }
+                    }
+                }
+                catch { /* ignore */ }
+                return orig.apply(this, arguments);
+            };
+            hookedMsg++;
+        }
+    }
+    w('boot.log', 'msg service proto hooks installed count=' + hookedMsg);
+}
+catch (e) {
+    w('boot.log', 'msg service proto hook failed: ' + e.message);
+}
 function ntSession() {
     if (G.__ntSession)
         return G.__ntSession;
@@ -3708,6 +4156,106 @@ function probeResolveSession() {
     }
     return { session, engine, trace };
 }
+// ---------- 合并转发（合并聊天记录）：索引 resId / 外层 msgId → 回查内容所需的 peer 与根消息 ----------
+// 收到的合并转发只带 resId（XML 里的 m_resid），真正取内容必须调用内核 getMultiMsg(peer, rootMsgId, parentMsgId)；
+// peer 是「收到这条转发消息的会话」，rootMsgId 是外层消息 msgId —— 入站解析时顺手记下这层映射。
+const forwardIndex = new Map();
+const FORWARD_INDEX_MAX = 800;
+function rememberForward(key, info) {
+    if (!key)
+        return;
+    forwardIndex.set(key, info);
+    if (forwardIndex.size > FORWARD_INDEX_MAX)
+        forwardIndex.delete(forwardIndex.keys().next().value);
+}
+function rememberForwardOfMessage(m, fwd) {
+    try {
+        const resId = String((fwd && (fwd.resId || fwd.msgResid || fwd.resid || fwd.fileUuid)) || '');
+        const msgId = String((m && m.msgId) || '');
+        if (!resId && !msgId)
+            return;
+        const peerUid = String((m && (m.peerUid || m.senderUid)) || '');
+        if (!peerUid)
+            return;
+        const info = {
+            peer: { chatType: Number(m && m.chatType) || 1, peerUid, guildId: String((m && m.guildId) || '') },
+            rootMsgId: msgId,
+            parentMsgId: msgId,
+            resId,
+            fileName: String((fwd && (fwd.fileName || fwd.fileUuid)) || ''),
+            at: Date.now(),
+        };
+        if (resId)
+            rememberForward(resId, info);
+        if (msgId)
+            rememberForward(msgId, info);
+    }
+    catch { /* ignore */ }
+}
+function resolveForwardInfo(key) {
+    const k = String(key || '').trim();
+    if (!k)
+        return null;
+    const hit = forwardIndex.get(k);
+    if (hit)
+        return hit;
+    // 缓存丢失时兜底：key 若正好是消息缓存里的 message_id，直接用它的会话上下文拼 peer
+    const rec = msgCache.get(k);
+    if (rec) {
+        const peer = peerFromMsgRec(rec);
+        if (peer && peer.peerUid)
+            return { peer, rootMsgId: k, parentMsgId: k, resId: '', fileName: '', source: 'msgCache' };
+    }
+    return null;
+}
+// 内核 getMultiMsg 返回的内部消息 → OneBot 转发节点（sender/time/message 键名与普通消息事件一致）
+function forwardNodeFromMsg(m) {
+    const hs = historySegs(m);
+    const uin = String((m && m.senderUin) || '');
+    const uid = String((m && m.senderUid) || '');
+    const isGroup = Number(m && m.chatType) === 2;
+    return {
+        sender: {
+            user_id: /^\d+$/.test(uin) ? Number(uin) : (uin || uid),
+            uid,
+            nickname: (m && (m.sendNickName || m.sendMemberName)) || '',
+            card: (m && m.sendMemberName) || '',
+        },
+        time: Number((m && m.msgTime) || 0) || 0,
+        message_type: isGroup ? 'group' : 'private',
+        message_id: String((m && m.msgId) || ''),
+        message_seq: String((m && m.msgSeq) || ''),
+        message: hs.segs,
+        raw_message: hs.text,
+    };
+}
+ob.on('get_forward_msg', async (p) => {
+    const src = p || {};
+    const pick = [src.message_id, src.id, src.res_id, src.resId, src.forward_id, src.forwardId]
+        .find((v) => v != null && String(v).trim() !== '');
+    const key = String(pick == null ? '' : pick).trim();
+    if (!key)
+        throw new Error('missing message_id / id: 请传合并转发的 forward 段 id，或外层消息 message_id');
+    const info = resolveForwardInfo(key);
+    if (!info || !info.peer || !info.peer.peerUid) {
+        throw new Error('forward not found in cache: ' + key + '（仅能回查本机最近收到或拉取过的合并转发）');
+    }
+    const rootMsgId = String(info.rootMsgId || '');
+    const reqArg = {
+        peer: { chatType: Number(info.peer.chatType) || 1, peerUid: String(info.peer.peerUid), guildId: String(info.peer.guildId || '') },
+        rootMsgId,
+        parentMsgId: String(info.parentMsgId || rootMsgId),
+    };
+    const r = await rpcCmd('nodeIKernelMsgService/getMultiMsg', [reqArg], { peerId: (p && p.peerId) || mainPeer() || 2 });
+    const ok = kernelCallOk(r);
+    if (!ok) {
+        w('action.log', 'get_forward_msg FAIL key=' + key + ' req=' + JSON.stringify(reqArg) + ' <- ' + safeJson(r, 800));
+        throw new Error('getMultiMsg failed: ' + safeJson(r && (r.payload || r), 400));
+    }
+    const nodes = toArray(r.payload && r.payload.msgList).map(forwardNodeFromMsg);
+    w('action.log', 'get_forward_msg ok key=' + key + ' root=' + rootMsgId + ' count=' + nodes.length);
+    return { messages: nodes, message: nodes };
+});
 // ---------- 历史消息：内核 RPC 拉取 + 本地入站缓存兜底 ----------
 function historySegs(m) {
     const els = toArray(m && m.elements).filter(Boolean);
@@ -3756,7 +4304,9 @@ function historySegs(m) {
         }
         else if (e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement) {
             const fwd = e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement;
-            segs.push({ type: 'forward', data: { res_id: fwd.resId || fwd.msgResid || fwd.fileUuid || '', name: fwd.fileName || '', element_type: Number(e.elementType) } });
+            rememberForwardOfMessage(m, fwd);
+            const resId = String(fwd.resId || fwd.msgResid || fwd.resid || fwd.fileUuid || '');
+            segs.push({ type: 'forward', data: { id: resId, res_id: resId, name: fwd.fileName || '', element_type: Number(e.elementType) } });
             text += '[合并转发]';
         }
         else if (e.marketFaceElement) {
@@ -3769,6 +4319,10 @@ function historySegs(m) {
 }
 function historyRowFromMsg(m) {
     if (!m || !m.msgId)
+        return null;
+    // msgType 1 = kNull（本地删除占位）、5 = 撤回/系统提示（msgType=5 subMsgType=4 为撤回）：不再按原文渲染
+    const mt = Number(m.msgType) || 0;
+    if (mt === 1 || mt === 5)
         return null;
     const isGroup = Number(m.chatType) === 2;
     const { segs, text } = historySegs(m);
@@ -4470,6 +5024,10 @@ ob.on('send_private_msg', async (p) => {
         uid = uidForUin(uinIn);
     if (!uid)
         return { ok: false, error: '缺少 peerUid 或 user_id(uin)；好友可直接传 user_id，非好友需提供 peerUid' };
+    if (isNodeMessage(p && p.message)) {
+        // OneBot v11：message 里带 node 段时等价于发送合并转发
+        return await ob.actions.get('send_private_forward_msg')(Object.assign({}, p, { messages: nodeSegsOf(p.message), message: undefined }));
+    }
     const uin = uinForUid(uid) || uinIn;
     const obj = {
         msgId: '0',
@@ -4563,6 +5121,10 @@ ob.on('win_windows', async (p) => {
 });
 ob.on('send_group_msg', async (p) => {
     const gid = String(p.group_id || p.groupId || p.group_uin || '');
+    if (isNodeMessage(p && p.message)) {
+        // OneBot v11：message 里带 node 段时等价于发送合并转发
+        return await ob.actions.get('send_group_forward_msg')(Object.assign({}, p, { messages: nodeSegsOf(p.message), message: undefined }));
+    }
     const code = codeForGroup(gid);
     const peer = p.peerId || mainPeer() || 2;
     const obj = {
@@ -4588,6 +5150,402 @@ ob.on('send_msg', async (p) => {
         return { ok: false, error: 'send handler missing' };
     w('action.log', 'send_msg type=' + (isGroup ? 'group' : 'private') + ' -> ' + (isGroup ? 'send_group_msg' : 'send_private_msg'));
     return await target(Object.assign({}, p || {}));
+});
+// ---------- 合并转发出站（合并聊天记录）----------
+// 载荷来自 QQ 9.9.38 电脑端「多选 → 合并转发」的真实渲染层请求（forward-probe.log / req.log 抓到）：
+//   RPC nodeIKernelMsgService/multiForwardMsgWithComment
+//   payload[0] = { msgInfos: [{ msgId, senderShowName }], srcContact, dstContact, commentElements: [], msgAttributeInfos: {} }
+//   成功回包 payload = { result: 0, errMsg: "success" }，消息由内核直接投递到 dstContact（外层表现为 [聊天记录] 卡片）。
+// 约束：该接口只能引用「真实存在的消息 msgId」；自定义内容节点（name/uin/content）内核没有对应入口。
+function isNodeMessage(message) {
+    return Array.isArray(message) && message.some((s) => s && s.type === 'node');
+}
+function nodeSegsOf(message) {
+    return Array.isArray(message) ? message.filter((s) => s && s.type === 'node') : [];
+}
+function fwdContactDto(chatType, peerUid, guildId) {
+    return { chatType: Number(chatType) === 1 ? 1 : 2, peerUid: String(peerUid), guildId: String(guildId || '') };
+}
+function fwdNodeData(n) {
+    if (n && typeof n === 'object' && n.data && typeof n.data === 'object')
+        return n.data;
+    return n && typeof n === 'object' ? n : {};
+}
+function fwdNodeIdOf(n) {
+    if (n == null)
+        return '';
+    if (typeof n === 'string' || typeof n === 'number')
+        return String(n).trim();
+    const d = fwdNodeData(n);
+    const raw = d.id != null ? d.id : d.message_id != null ? d.message_id : d.msgId != null ? d.msgId : '';
+    return raw == null ? '' : String(raw).trim();
+}
+function fwdNodeLooksCustomContent(n) {
+    const d = fwdNodeData(n);
+    return d.content !== undefined || d.uin !== undefined || d.user_id !== undefined || d.name !== undefined || d.nickname !== undefined;
+}
+function fwdMessageIdsOf(p) {
+    const raw = p && (p.message_ids !== undefined ? p.message_ids : (p.msg_ids !== undefined ? p.msg_ids : p.ids));
+    if (raw == null)
+        return [];
+    if (Array.isArray(raw))
+        return raw.map((x) => String(x == null ? '' : x).trim()).filter(Boolean);
+    if (typeof raw === 'object')
+        return toArray(raw).map((x) => String(x == null ? '' : x).trim()).filter(Boolean);
+    return String(raw).split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
+}
+function fwdMessagesOf(p) {
+    const m = p && p.messages !== undefined ? p.messages : p && p.message !== undefined ? p.message : null;
+    let arr = [];
+    if (Array.isArray(m))
+        arr = m;
+    else if (m && typeof m === 'object')
+        arr = [m];
+    else if (typeof m === 'string' && m.trim()) {
+        // send_*_forward_msg 允许把 messages 作为 JSON 数组字符串传入
+        try {
+            const j = JSON.parse(m);
+            if (Array.isArray(j))
+                arr = j;
+        }
+        catch { /* ignore */ }
+    }
+    if (!arr.length) {
+        const ids = fwdMessageIdsOf(p);
+        if (ids.length)
+            arr = ids.map((id) => ({ type: 'node', data: { id } }));
+    }
+    return arr;
+}
+function fwdSenderNameOf(msgId, given) {
+    const g = given == null ? '' : String(given).trim();
+    if (g)
+        return g;
+    try {
+        const rec = msgCache.get(String(msgId));
+        if (rec)
+            return String(rec.sender_nickname || '');
+    }
+    catch { /* ignore */ }
+    return '';
+}
+function fwdSrcContactOf(p) {
+    if (!p)
+        return null;
+    const sg = p.src_group_id != null && String(p.src_group_id) !== '' ? String(p.src_group_id) : (p.source_group_id != null && String(p.source_group_id) !== '' ? String(p.source_group_id) : '');
+    if (sg)
+        return fwdContactDto(2, codeForGroup(sg));
+    const su = p.src_user_id != null && String(p.src_user_id) !== '' ? String(p.src_user_id) : (p.source_user_id != null && String(p.source_user_id) !== '' ? String(p.source_user_id) : '');
+    if (su) {
+        const uid = /^u_/.test(su) ? su : (uidForUin(su) || su);
+        return fwdContactDto(1, uid);
+    }
+    if (p.src_peer_uid != null && String(p.src_peer_uid) !== '')
+        return fwdContactDto(Number(p.src_chat_type) === 1 ? 1 : 2, p.src_peer_uid);
+    return null;
+}
+// 按 msgId 找来源会话：先看显式来源参数，其次看本地消息缓存里这条消息属于哪个会话，最后退回目标会话
+function fwdResolveSrcContact(msgInfos, dst) {
+    for (const it of msgInfos) {
+        try {
+            const rec = msgCache.get(String(it.msgId));
+            if (rec) {
+                const peer = peerFromMsgRec(rec);
+                if (peer && peer.peerUid)
+                    return fwdContactDto(peer.chatType, peer.peerUid);
+            }
+        }
+        catch { /* ignore */ }
+    }
+    return dst;
+}
+function fwdBuildMsgInfos(nodes) {
+    const infos = [];
+    const missing = [];
+    const custom = [];
+    nodes.forEach((n, i) => {
+        const id = fwdNodeIdOf(n);
+        if (!id) {
+            if (fwdNodeLooksCustomContent(n))
+                custom.push(i);
+            else
+                missing.push(i);
+            return;
+        }
+        const d = fwdNodeData(n);
+        const nm = d.name != null ? d.name : d.nickname != null ? d.nickname : d.senderName;
+        infos.push({ msgId: id, senderShowName: fwdSenderNameOf(id, nm) });
+    });
+    return { infos, missing, custom };
+}
+// 核心发送：multiForwardMsgWithComment（与电脑端合并转发走同一条 kernel 路径）
+// ---------- 自定义内容节点的合并转发（name / uin / content）----------
+// 9.9.38-55723 实测得出的可行链路（内核 buildMultiForwardMsg 只认 sendType=1、sendStatus=2 且 sender 可解析的记录；
+// addLocalRecordMsg 造的本地记录 senderUid 为空，会报 "get sender nickname failed!"）：
+//   1) addSendMsg 在「中转会话」创建一条发送中记录（msgId 显式指定，senderUid=本机）
+//   2) sendMsg 带同一 msgId 提交 → 记录转为已发送（sendStatus=2，senderUid / 昵称已解析）
+//   3) multiForwardMsgWithComment 以这些记录为源构建合并转发并投递到目标会话
+//   4) recallMsg 撤回中转会话里的中间记录 —— 卡片内容是已上传服务器的快照，撤回不影响读回
+// 中转会话：节点配置 forwardRelay（QQ号或 uid）的私聊优先；未配置则退回目标会话本身（会短暂可见，随后撤回）。
+// 限制：昵称 / QQ号由内核按发送者资料解析，自定义 name / uin 不会生效，展示为当前登录账号。
+function fwdGenMsgId(used) {
+    for (;;) {
+        const id = '78' + String(Date.now()) + String(Math.floor(Math.random() * 9000) + 1000); // 2+13+4 = 19 位
+        if (!used.has(id)) {
+            used.add(id);
+            return id;
+        }
+    }
+}
+function fwdRelayHintOf(p) {
+    if (!p)
+        return null;
+    const v = p.relay_user_id != null ? p.relay_user_id : p.relay_uin != null ? p.relay_uin : p.relay;
+    if (v == null || String(v).trim() === '')
+        return null;
+    return fwdRelayPeerOf(String(v).trim());
+}
+function fwdRelayPeerOf(target) {
+    const peer = privatePeerOf(target);
+    if (!peer || !/^u_/.test(String(peer.peerUid || '')))
+        return null;
+    return { chatType: 1, peerUid: String(peer.peerUid), guildId: '' };
+}
+function fwdRelayPeerFromConfig() {
+    let relay = '';
+    try {
+        const cfg = typeof ob.getNodeConfig === 'function' ? ob.getNodeConfig() : {};
+        relay = String((cfg && cfg.forwardRelay) || '').trim();
+    }
+    catch { /* ignore */ }
+    if (!relay)
+        return null;
+    return fwdRelayPeerOf(relay);
+}
+function fwdNormalizeOutElements(els) {
+    return (els || []).map((el0) => {
+        const el = Object.assign({}, el0);
+        el.elementId = el.elementId != null && String(el.elementId) !== '' ? String(el.elementId) : '0';
+        el.elementGroupId = Number(el.elementGroupId) || 0;
+        el.extBufForUI = el.extBufForUI || Buffer.alloc(0);
+        if (el.elementType === 1 && el.textElement) {
+            const te = el.textElement;
+            el.textElement = {
+                content: String(te.content != null ? te.content : ''),
+                atType: Number(te.atType) || 0,
+                atUid: te.atUid != null ? String(te.atUid) : '0',
+                atTinyId: te.atTinyId != null ? String(te.atTinyId) : '0',
+                atNtUid: te.atNtUid != null ? String(te.atNtUid) : '',
+                subElementType: Number(te.subElementType) || 0,
+                atChannelId: te.atChannelId != null ? String(te.atChannelId) : '0',
+                linkInfo: te.linkInfo !== undefined ? te.linkInfo : null,
+                atRoleId: te.atRoleId != null ? String(te.atRoleId) : '0',
+                atRoleColor: Number(te.atRoleColor) || 0,
+                atRoleName: te.atRoleName != null ? String(te.atRoleName) : '',
+                needNotify: Number(te.needNotify) || 0,
+            };
+        }
+        return el;
+    });
+}
+async function fwdCustomRecordReady(peer, msgId, peerId) {
+    for (let i = 0; i < 30; i++) {
+        await sleep(150);
+        const rq = await rpcCmd('nodeIKernelMsgService/getMsgsByMsgId', [{ peer, msgIds: [msgId] }], { peerId });
+        const ml = rq && rq.payload && rq.payload.msgList;
+        const rec = ml && (ml[0] || ml['0']);
+        if (rec) {
+            const st = Number(rec.sendStatus) || 0;
+            if (st === 2 || st === 0)
+                return st;
+        }
+    }
+    return -1;
+}
+async function fwdSendCustomNodes(opts) {
+    const dst = opts.dst;
+    const peerId = opts.peerId || mainPeer() || 2;
+    const relay = opts.relayHint || fwdRelayPeerFromConfig() || dst;
+    const relayIsDst = relay.chatType === dst.chatType && String(relay.peerUid) === String(dst.peerUid);
+    const custom = opts.nodes.map((n) => {
+        const d = fwdNodeData(n);
+        const name = d.name != null ? d.name : (d.nickname != null ? d.nickname : '');
+        const content = d.content !== undefined ? d.content : (d.message !== undefined ? d.message : null);
+        return { name: name == null ? '' : String(name), content };
+    });
+    for (let i = 0; i < custom.length; i++) {
+        if (custom[i].content === null || custom[i].content === undefined) {
+            throw new Error('messages[' + i + '] 自定义节点缺少 content 字段（可为文本或 OneBot 消息段数组）');
+        }
+    }
+    return await enqueueSend(async () => {
+        const used = new Set();
+        const created = [];
+        const sentIds = [];
+        try {
+            for (let i = 0; i < custom.length; i++) {
+                const els = fwdNormalizeOutElements(buildOutboundElements(custom[i].content));
+                const msgId = fwdGenMsgId(used);
+                const addDto = { msgId, peer: relay, msgElements: els, msgAttributeInfos: [] };
+                const ra = await rpcCmd('nodeIKernelMsgService/addSendMsg', [addDto], { peerId });
+                if (!kernelCallOk(ra))
+                    throw new Error('addSendMsg failed node=' + i + ': ' + safeJson(ra && ra.payload, 300));
+                created.push(msgId);
+                const sendDto = { msgId, peer: relay, msgElements: els, msgAttributeInfos: [] };
+                const rs = await rpcCmd('nodeIKernelMsgService/sendMsg', [sendDto], { peerId });
+                if (!kernelCallOk(rs))
+                    throw new Error('sendMsg failed node=' + i + ': ' + safeJson(rs && rs.payload, 300));
+                const st = await fwdCustomRecordReady(relay, msgId, peerId);
+                w('action.log', 'fwdCustom node=' + i + ' relay=' + JSON.stringify(relay) + ' msgId=' + msgId + ' status=' + st);
+                if (st !== 2)
+                    throw new Error('中转记录未进入已发送状态（sendStatus=' + st + '）node=' + i + ' msgId=' + msgId);
+                sentIds.push(msgId);
+            }
+            const infos = opts.nodes.map((n, i) => ({ msgId: created[i], senderShowName: custom[i].name }));
+            const dto = { msgInfos: infos, srcContact: relay, dstContact: dst, commentElements: [], msgAttributeInfos: {} };
+            const rm = await rpcCmd('nodeIKernelMsgService/multiForwardMsgWithComment', [dto, null], { peerId });
+            const ok = kernelCallOk(rm);
+            w('action.log', opts.label + ' (custom) ok=' + ok + ' count=' + infos.length + ' relay=' + JSON.stringify(relay) + ' dst=' + JSON.stringify(dst) + ' <- ' + safeJson(rm && (rm.payload || rm), 800));
+            if (!ok)
+                throw new Error((opts.label || 'multiForwardMsgWithComment') + ' failed: ' + safeJson(rm && (rm.payload || rm), 500));
+            return {
+                ok: true, message_id: null, count: infos.length,
+                src_contact: relay, dst_contact: dst,
+                custom_nodes: true, relay_contact: relay, relay_is_target: relayIsDst,
+                sender_show_name_applied: false,
+                response: rm,
+            };
+        }
+        finally {
+            // 清理中转会话里的中间记录：已发出的走撤回（对方侧不再显示原消息），未发出的走删除
+            try {
+                if (sentIds.length) {
+                    const rr = await rpcCmd('nodeIKernelMsgService/recallMsg', [{ peer: relay, msgIds: sentIds }], { peerId });
+                    w('action.log', 'fwdCustom recall relay=' + JSON.stringify(relay) + ' ids=' + sentIds.join(',') + ' ok=' + kernelCallOk(rr));
+                }
+            }
+            catch (e) {
+                w('action.log', 'fwdCustom recall failed: ' + (e && e.message));
+            }
+            try {
+                const unsent = created.filter((id) => sentIds.indexOf(id) < 0);
+                if (unsent.length)
+                    await rpcCmd('nodeIKernelMsgService/deleteMsg', [{ peer: relay, msgIds: unsent }], { peerId });
+            }
+            catch { /* ignore */ }
+            // 中间记录的原文会留在本地入站缓存里（撤回只更新内核记录，缓存按 msgId 去重不再刷新）：手动剔除，避免历史接口回显中转内容
+            for (const id of created) {
+                try {
+                    msgCache.delete(String(id));
+                }
+                catch { /* ignore */ }
+            }
+        }
+    });
+}
+async function fwdSendCore(opts) {
+    const dst = fwdContactDto(opts.dstChatType, opts.dstPeerUid);
+    if (!opts.dstPeerUid)
+        throw new Error('缺少转发目标：group_id / user_id');
+    if (!opts.nodes.length)
+        throw new Error('messages 不能为空：需要至少一个 node（自定义 {"type":"node","data":{"name":"昵称","uin":"QQ号","content":"内容"}}，或引用 {"type":"node","data":{"id":"<消息ID>"}}），或改传 message_ids');
+    const built = fwdBuildMsgInfos(opts.nodes);
+    if (built.custom.length) {
+        if (built.infos.length || built.missing.length) {
+            throw new Error('同一合并转发里暂不支持混用「已有消息 ID」与「自定义内容节点」：请拆成两条发送');
+        }
+        return await fwdSendCustomNodes({ label: opts.label, dst, nodes: opts.nodes, relayHint: opts.relayHint, peerId: opts.peerId });
+    }
+    if (built.missing.length) {
+        throw new Error('messages[' + built.missing.join(',') + '] 缺少消息内容：每个 node 需带 data.id（真实 message_id）或 data.content（自定义内容）');
+    }
+    const src = opts.srcHint || fwdResolveSrcContact(built.infos, dst);
+    const dto = {
+        msgInfos: built.infos,
+        srcContact: src,
+        dstContact: dst,
+        commentElements: [],
+        msgAttributeInfos: {},
+    };
+    const r = await enqueueSend(() => rpcCmd('nodeIKernelMsgService/multiForwardMsgWithComment', [dto, null], { peerId: opts.peerId || mainPeer() || 2 }));
+    const ok = kernelCallOk(r);
+    w('action.log', opts.label + ' ok=' + ok + ' src=' + JSON.stringify(src) + ' dst=' + JSON.stringify(dst) + ' infos=' + JSON.stringify(built.infos) + ' <- ' + safeJson(r, 1200));
+    if (!ok)
+        throw new Error((opts.label || 'multiForwardMsgWithComment') + ' failed: ' + safeJson(r && (r.payload || r), 500));
+    return { ok: true, message_id: null, count: built.infos.length, src_contact: src, dst_contact: dst, response: r };
+}
+ob.on('send_group_forward_msg', async (p) => {
+    const gid = String((p && (p.group_id != null ? p.group_id : p.groupId != null ? p.groupId : p.group_uin != null ? p.group_uin : '')) || '').trim();
+    if (!gid)
+        throw new Error('missing group_id');
+    return await fwdSendCore({
+        label: 'send_group_forward_msg',
+        dstChatType: 2,
+        dstPeerUid: String(codeForGroup(gid)),
+        nodes: fwdMessagesOf(p),
+        srcHint: fwdSrcContactOf(p),
+        relayHint: fwdRelayHintOf(p),
+        peerId: p && p.peerId,
+    });
+});
+ob.on('send_private_forward_msg', async (p) => {
+    const peer = privatePeerOf((p && (p.peerUid || p.peer_uid || p.user_id || p.target_id || p.uin)) || '');
+    if (!peer.peerUid)
+        throw new Error('missing user_id / peerUid');
+    return await fwdSendCore({
+        label: 'send_private_forward_msg',
+        dstChatType: 1,
+        dstPeerUid: String(peer.peerUid),
+        nodes: fwdMessagesOf(p),
+        srcHint: fwdSrcContactOf(p),
+        relayHint: fwdRelayHintOf(p),
+        peerId: p && p.peerId,
+    });
+});
+ob.on('send_forward_msg', async (p) => {
+    const type = String((p && p.message_type) || '');
+    const hasGroup = !!(p && p.group_id != null && String(p.group_id) !== '');
+    const hasUser = !!(p && ((p.user_id != null && String(p.user_id) !== '') || (p.peerUid != null && String(p.peerUid) !== '')));
+    const isGroup = type === 'group' || (type !== 'private' && (hasGroup || (!hasUser && !type)));
+    const target = ob.actions.get(isGroup ? 'send_group_forward_msg' : 'send_private_forward_msg');
+    if (!target)
+        throw new Error('forward handler missing');
+    w('action.log', 'send_forward_msg type=' + (isGroup ? 'group' : 'private') + ' -> ' + (isGroup ? 'send_group_forward_msg' : 'send_private_forward_msg'));
+    return await target(Object.assign({}, p || {}));
+});
+ob.on('forward_group_single_msg', async (p) => {
+    const gid = String((p && (p.group_id != null ? p.group_id : p.groupId != null ? p.groupId : '')) || '').trim();
+    if (!gid)
+        throw new Error('missing group_id');
+    const mid = String((p && (p.message_id != null ? p.message_id : p.id != null ? p.id : '')) || '').trim();
+    if (!mid)
+        throw new Error('missing message_id');
+    return await fwdSendCore({
+        label: 'forward_group_single_msg',
+        dstChatType: 2,
+        dstPeerUid: String(codeForGroup(gid)),
+        nodes: [{ type: 'node', data: { id: mid } }],
+        srcHint: fwdSrcContactOf(p),
+        relayHint: fwdRelayHintOf(p),
+        peerId: p && p.peerId,
+    });
+});
+ob.on('forward_friend_single_msg', async (p) => {
+    const peer = privatePeerOf((p && (p.peerUid || p.peer_uid || p.user_id || p.target_id || p.uin)) || '');
+    if (!peer.peerUid)
+        throw new Error('missing user_id / peerUid');
+    const mid = String((p && (p.message_id != null ? p.message_id : p.id != null ? p.id : '')) || '').trim();
+    if (!mid)
+        throw new Error('missing message_id');
+    return await fwdSendCore({
+        label: 'forward_friend_single_msg',
+        dstChatType: 1,
+        dstPeerUid: String(peer.peerUid),
+        nodes: [{ type: 'node', data: { id: mid } }],
+        srcHint: fwdSrcContactOf(p),
+        relayHint: fwdRelayHintOf(p),
+        peerId: p && p.peerId,
+    });
 });
 // ---------- 戳一戳（nudge / poke）----------
 function grayTipParam(tp, key) {
@@ -4751,29 +5709,92 @@ async function broadcastPoke(m, isGroup, poke) {
 }
 async function sendPoke(p) {
     const isGroup = !!(p && (p.group_id || p.groupId));
-    let contact;
+    let chatType;
+    let peerUid = '';
+    let chatUin;
     let targetUid = '';
     let targetUin = '';
     if (isGroup) {
         const gid = String(p.group_id || p.groupId || '');
-        const code = codeForGroup(gid);
+        if (!gid)
+            throw new Error('missing group_id');
+        // 群号输入错误或群列表尚未同步时，QQ 包装层只会抛出模糊的
+        // “Cannot convert undefined or null to object”。先在桥侧给出可定位错误。
+        if (!groupMap.size)
+            await fetchGroupList().catch(() => []);
+        const group = Array.from(groupMap.values()).find((g) => String(g.groupUin) === gid || String(g.groupCode) === gid);
+        if (!group) {
+            throw new Error('当前账号群列表中不存在群 ' + gid + '；请确认 group_id，或先调用 get_group_list 同步群列表');
+        }
+        const groupUin = String(group.groupUin || gid);
+        const code = String(group.groupCode || group.groupUin || gid);
         const target = String((p.user_id || p.target_id || p.uid || p.member_uid) || '');
-        const members = await fetchGroupMembers(gid);
-        const mm = members.find((x) => String(x.user_id) === target || String(x.uid) === target);
-        targetUid = mm && mm.uid || /^u_/.test(target) ? target : uidForUin(target);
-        targetUin = mm && mm.user_id || target;
-        contact = { chatType: 2, peerUid: code, guildId: '', memberUid: targetUid, targetUid, targetUin: String(targetUin) };
+        if (!target)
+            throw new Error('missing user_id');
+        if (/^\d+$/.test(target)) {
+            targetUin = target;
+            targetUid = uidForUin(target) || '';
+        }
+        else {
+            // 只有调用方传 u_ uid 时才需要拉成员表/预热；数字 QQ 可直接作为 targetUin。
+            const members = await fetchGroupMembers(code);
+            const mm = members.find((x) => String(x.user_id) === target || String(x.uid) === target);
+            if (mm && mm.uid)
+                targetUid = String(mm.uid);
+            else if (/^u_/.test(target))
+                targetUid = target;
+            else
+                targetUid = (await ensureGroupUid(code, target, 3000)) || uidForUin(target) || '';
+            targetUin = String((mm && mm.user_id) || uinForUid(targetUid) || '');
+        }
+        if (!/^\d+$/.test(targetUin)) {
+            throw new Error('cannot resolve target user_id to numeric QQ: ' + target);
+        }
+        chatType = 2;
+        peerUid = code;
+        chatUin = Number(groupUin) || Number(code);
     }
     else {
         const target = String((p.user_id || p.target_id || p.uid) || '');
-        targetUid = /^u_/.test(target) ? target : uidForUin(target);
-        targetUin = /^u_/.test(target) ? uinForUid(targetUid) : target;
-        contact = { chatType: 1, peerUid: targetUid || target, guildId: '', memberUid: targetUid, targetUid, targetUin: String(targetUin) };
+        if (!target)
+            throw new Error('missing user_id');
+        targetUid = /^u_/.test(target) ? target : uidForUin(target) || '';
+        targetUin = /^\d+$/.test(target) ? target : (uinForUid(targetUid) || '');
+        if (!/^\d+$/.test(targetUin)) {
+            throw new Error('cannot resolve target user_id to numeric QQ: ' + target);
+        }
+        if (!targetUid) {
+            throw new Error('私聊戳一戳需要 QQ NT 内部 uid；请先收到该用户消息、同步好友列表，或传入 u_ 开头的 uid');
+        }
+        chatType = 1;
+        peerUid = targetUid;
+        chatUin = Number(targetUin);
     }
-    const r = await rpcCmd('nodeIKernelMsgService/sendNudge', [contact], { peerId: (p && p.peerId) || mainPeer() || 2 });
-    const ok = !!(r && r.meta && r.meta.promiseStatue === 'full');
-    w('action.log', 'sendNudge contact=' + JSON.stringify(contact) + ' ok=' + ok + ' <- ' + JSON.stringify(r).slice(0, 1500));
-    return { ok, group_id: isGroup ? String(p.group_id) : undefined, user_id: Number(targetUin) || targetUin, target_id: Number(targetUin) || targetUin, uid: targetUid, response: r };
+    const targetUinNum = Number(targetUin);
+    // 9.9.38 渲染层 PokeInteractService 实际提交的是单个扁平 DTO：
+    // { chatType, peerUid, targetUin, chatUin, guildId }。
+    // 不能按 C++ 底层签名直接传 (contact,targetUin,chatUin)，否则 IPC 包装层取不到 chatUin。
+    const req = {
+        chatType,
+        peerUid,
+        targetUin: targetUinNum,
+        chatUin,
+        guildId: '',
+    };
+    const r = await rpcCmd('nodeIKernelMsgService/sendNudge', [req], { peerId: (p && p.peerId) || mainPeer() || 2 });
+    const ok = kernelCallOk(r);
+    w('action.log', 'sendNudge req=' + JSON.stringify(req) + ' uid=' + targetUid + ' ok=' + ok + ' <- ' + safeJson(r, 1500));
+    if (!ok) {
+        throw new Error('sendNudge failed: ' + safeJson(r && (r.payload || r), 500));
+    }
+    return {
+        ok: true,
+        group_id: isGroup ? String(p.group_id) : undefined,
+        user_id: targetUinNum,
+        target_id: targetUinNum,
+        uid: targetUid,
+        response: r,
+    };
 }
 ob.on('poke', sendPoke);
 ob.on('send_poke', sendPoke);
@@ -4825,7 +5846,8 @@ function rpcCmd(cmdName, payload, opts = {}) {
                 return resolve({ error: 'no handler for ' + ch });
         }
         const cb = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
-        const timer = setTimeout(() => { pending.delete(cb); resolve({ timeout: true, callbackId: cb }); }, 8000);
+        const rpcTimeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 8000;
+        const timer = setTimeout(() => { pending.delete(cb); resolve({ timeout: true, callbackId: cb }); }, rpcTimeoutMs);
         pending.set(cb, (d) => { clearTimeout(timer); resolve(d); });
         const req = { type: 'request', callbackId: cb, eventName: opts.eventName || 'ntApi', peerId };
         const cmd = { cmdName, cmdType: opts.cmdType || 'invoke', payload: payload || [] };
@@ -4834,7 +5856,8 @@ function rpcCmd(cmdName, payload, opts = {}) {
             senderFrame: null, processId: 1, frameId: 1, reply: () => { }, returnValue: undefined, ports: [], type: 'ipc',
         };
         w('action.log', 'RPC >> ' + cmdName + ' ' + JSON.stringify(payload || []).slice(0, 1200));
-        const ev = G.__qqEvents && G.__qqEvents.get(handlerCh) || G.__qqLastEvent || fakeEvent;
+        // 统一用自建假事件：sender.send 直接进 watchSend，避免旧窗口销毁后 G.__qqEvents 里的事件失效导致回包丢失
+        const ev = fakeEvent;
         try {
             if (useEmit)
                 ipcMain.emit(handlerCh, ev, req, cmd);
@@ -5062,7 +6085,9 @@ async function handleMsgList(payload) {
                 }
                 else if (e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement) {
                     const fwd = e.multiForwardMsgElement || e.forwardMsgElement || e.structLongMsgElement;
-                    segs.push({ type: 'forward', data: { res_id: fwd.resId || fwd.msgResid || fwd.fileUuid || '', name: fwd.fileName || '', element_type: Number(e.elementType) } });
+                    rememberForwardOfMessage(m, fwd);
+                    const resId = String(fwd.resId || fwd.msgResid || fwd.resid || fwd.fileUuid || '');
+                    segs.push({ type: 'forward', data: { id: resId, res_id: resId, name: fwd.fileName || '', element_type: Number(e.elementType) } });
                     text += '[合并转发]';
                 }
                 else if (e.marketFaceElement) {
@@ -5146,13 +6171,13 @@ async function handleMsgList(payload) {
             }
             catch { /* ignore */ }
             w('msgs.log', 'ONEBOT ' + JSON.stringify(ev).slice(0, 1200));
-            // 本地指令 #LB（#QP 为兼容别名）：回复机器人名/版本、操作系统、内存、运行时间（群聊、私聊均响应；
+            // 本地指令 #NC：回复机器人名/版本、操作系统、内存、运行时间（群聊、私聊均响应；
             // 自己发的消息已在上方 isSelfMsg 分支跳过，不会走到这里）
-            // 判定只看纯文本段：剔除 @昵称、[图片]/[语音] 等占位拼接，避免 "@机器人 #LB" 这类消息匹配失败。
+            // 判定只看纯文本段：剔除 @昵称、[图片]/[语音] 等占位拼接，避免 "@机器人 #NC" 这类消息匹配失败。
             const plainText = segs.filter((s) => s && s.type === 'text').map((s) => (s.data && s.data.text) || '').join('');
             const cmdText = plainText.replace(/@\S+/g, '').replace(/\s+/g, '').toUpperCase();
-            if (cmdText === '#LB' || cmdText === '#QP') {
-                w('msgcmd.log', '#LB hit plain="' + plainText + '" type=' + (isGroup ? 'group' : 'private') + ' peer=' + String(m.peerUid || m.senderUid));
+            if (cmdText === '#NC') {
+                w('msgcmd.log', '#NC hit plain="' + plainText + '" type=' + (isGroup ? 'group' : 'private') + ' peer=' + String(m.peerUid || m.senderUid));
                 void systemStatusHandler().then((st) => {
                     const reply = String((st && st.text) || '状态获取失败');
                     if (isGroup) {
@@ -5161,8 +6186,8 @@ async function handleMsgList(payload) {
                     else {
                         void sendText(1, m.senderUid, reply);
                     }
-                    w('msgs.log', '#LB reply -> ' + (isGroup ? 'group ' + m.peerUid : 'private ' + m.senderUid));
-                }).catch((e) => { w('msgdbg.log', '#LB reply error: ' + (e && e.message)); });
+                    w('msgs.log', '#NC reply -> ' + (isGroup ? 'group ' + m.peerUid : 'private ' + m.senderUid));
+                }).catch((e) => { w('msgdbg.log', '#NC reply error: ' + (e && e.message)); });
             }
             // 其余本地指令（/help /ping /clear）不再由桥接回复，命令统一交由外部下游适配器处理
         }

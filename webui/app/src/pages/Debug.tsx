@@ -34,7 +34,7 @@ const PID_KEY = 'qqonebot.debug.pid'
 
 // 高危写操作，执行前要求二次确认
 const DANGER_RE = /(kick|ban|leave|destroy|delete_friend|delete_msg|del_buddy|approval_friend|set_friend_add_request)/i
-const WRITE_RE = /^(set_|delete_|send_|poke|approve)/i
+const WRITE_RE = /^(set_|delete_|send_|forward_|poke|approve)/i
 
 // ---------- 工具 ----------
 
@@ -96,13 +96,414 @@ function buildTemplate(a: HelpAction | undefined): string {
   return JSON.stringify(obj, null, 2)
 }
 
-function responseKind(r: any): { cls: string; text: string } {
-  if (!r) return { cls: 'chip chip-mute', text: '无回包' }
-  if (r.status === 'offline') return { cls: 'chip chip-danger', text: '桥离线 / 超时' }
+type QuickValue = string | boolean
+type QuickValues = Record<string, QuickValue>
+type QuickWidget = 'text' | 'number' | 'textarea' | 'boolean' | 'select'
+
+interface QuickField {
+  key: string
+  label: string
+  hint?: string
+  placeholder?: string
+  widget?: QuickWidget
+  wide?: boolean
+  virtual?: boolean
+  required?: boolean | ((values: QuickValues) => boolean)
+  options?: { value: string; label: string }[]
+  visible?: (values: QuickValues) => boolean
+}
+
+const FIELD_LABELS: Record<string, string> = {
+  group_id: '群聊',
+  groupId: '群聊',
+  user_id: 'QQ',
+  target_id: '目标 QQ',
+  operator_id: '操作者 QQ',
+  message: '消息内容',
+  auto_escape: '按纯文本发送',
+  duration: '时长',
+  count: '数量',
+  times: '次数',
+  approve: '是否同意',
+  reason: '理由',
+  remark: '备注',
+  card: '群名片',
+  title: '头衔',
+  message_type: '消息类型',
+  message_ids: '消息 ID 列表',
+  message_id: '消息 ID',
+  src_group_id: '来源群聊',
+}
+
+const FIELD_PLACEHOLDERS: Record<string, string> = {
+  group_id: '请输入群号',
+  groupId: '请输入群号',
+  user_id: '请输入 QQ 号',
+  target_id: '请输入目标 QQ 号',
+  message: '请输入文本内容',
+  reason: '可选填写附言或理由',
+  remark: '请输入备注',
+  card: '请输入群名片',
+  title: '请输入头衔',
+  message_ids: '每行一个消息 ID（message_id）',
+  message_id: '请输入要转发的消息 ID',
+  src_group_id: '可选：消息原本所在群号',
+}
+
+function fieldLabel(key: string): string {
+  const base = FIELD_LABELS[key]
+  return base ? `${base}（${key}）` : key
+}
+
+function isOptionalHint(hint: string): boolean {
+  return /可选|省略|留空|可不|默认|optional/i.test(hint || '')
+}
+
+function widgetForField(key: string, hint: string): QuickWidget {
+  const k = key.toLowerCase()
+  const h = hint || ''
+  if (/bool|true\/false|是否|开关/i.test(h) || /^(enable|approve|accept|dismiss|block|refuse_forever|temp_block|both_del|is_dismiss|reject_add_request|auto_escape)$/.test(k)) {
+    return 'boolean'
+  }
+  if (k === 'message' || /文本|内容|多行|消息段/.test(h)) return 'textarea'
+  if (/秒|次数|时长|duration|count|times|num|数量/.test(h + k)) return 'number'
+  return 'text'
+}
+
+function pokeFields(kind: 'group' | 'friend' | 'auto'): QuickField[] {
+  const groupField: QuickField = {
+    key: 'group_id',
+    label: fieldLabel('group_id'),
+    hint: '群戳一戳需要填写群号',
+    placeholder: FIELD_PLACEHOLDERS.group_id,
+    required: true,
+  }
+  const userField: QuickField = {
+    key: 'user_id',
+    label: fieldLabel('user_id'),
+    hint: '被戳成员的 QQ 号，也支持桥可识别的 uid',
+    placeholder: FIELD_PLACEHOLDERS.user_id,
+    required: true,
+  }
+
+  if (kind === 'group') return [groupField, userField]
+  if (kind === 'friend') return [userField]
+
+  return [
+    {
+      key: '__scene',
+      label: '戳一戳场景',
+      widget: 'select',
+      virtual: true,
+      options: [
+        { value: 'group', label: '群戳一戳' },
+        { value: 'private', label: '私聊戳一戳' },
+      ],
+    },
+    {
+      ...groupField,
+      required: (values) => values.__scene !== 'private',
+      visible: (values) => values.__scene !== 'private',
+    },
+    userField,
+  ]
+}
+
+function forwardFields(kind: 'group' | 'friend' | 'auto', single: boolean): QuickField[] {
+  const groupField: QuickField = {
+    key: 'group_id',
+    label: fieldLabel('group_id'),
+    hint: '合并转发到的目标群',
+    placeholder: FIELD_PLACEHOLDERS.group_id,
+  }
+  const userField: QuickField = {
+    key: 'user_id',
+    label: fieldLabel('user_id'),
+    hint: '合并转发到的目标好友 QQ',
+    placeholder: FIELD_PLACEHOLDERS.user_id,
+  }
+  const idField: QuickField = single
+    ? {
+        key: 'message_id',
+        label: fieldLabel('message_id'),
+        hint: '要转发的单条消息 message_id',
+        placeholder: FIELD_PLACEHOLDERS.message_id,
+        wide: true,
+      }
+    : {
+        key: 'message_ids',
+        label: fieldLabel('message_ids'),
+        hint: '要合并进聊天记录的消息 ID，每行一个（引用本机真实消息）；与下方自定义节点二选一',
+        widget: 'textarea',
+        placeholder: FIELD_PLACEHOLDERS.message_ids,
+        wide: true,
+        required: (values) => !String(values['messages'] || '').trim(),
+      }
+  // 自定义内容节点（手写合并聊天记录）：JSON 数组字符串，后端 fwdMessagesOf 会解析并走「中转记录」链路
+  const customField: QuickField = {
+    key: 'messages',
+    label: '自定义内容节点 JSON（可选，与消息 ID 二选一）',
+    hint: '可选：手写聊天记录节点 JSON 数组，与消息 ID 二选一；昵称/QQ 号仅占位，展示为当前登录账号',
+    placeholder: '[{"type":"node","data":{"name":"昵称","uin":"123456","content":"文本或消息段数组"}}]',
+    widget: 'textarea',
+    wide: true,
+  }
+  const srcField: QuickField = {
+    key: 'src_group_id',
+    label: fieldLabel('src_group_id'),
+    hint: '消息原本所在群号；跨群合并转发时填写，不填则按本地缓存推断，否则默认目标群',
+    placeholder: FIELD_PLACEHOLDERS.src_group_id,
+  }
+
+  if (kind === 'group') {
+    return single
+      ? [{ ...groupField, required: true }, { ...idField, required: true }, srcField]
+      : [{ ...groupField, required: true }, idField, customField, srcField]
+  }
+  if (kind === 'friend') {
+    return single
+      ? [{ ...userField, required: true }, { ...idField, required: true }, srcField]
+      : [{ ...userField, required: true }, idField, customField, srcField]
+  }
+  return [
+    {
+      key: '__scene',
+      label: '合并转发场景',
+      widget: 'select',
+      virtual: true,
+      options: [
+        { value: 'group', label: '发到群聊' },
+        { value: 'private', label: '发到私聊' },
+      ],
+    },
+    {
+      ...groupField,
+      required: (values) => values.__scene !== 'private',
+      visible: (values) => values.__scene !== 'private',
+    },
+    {
+      ...userField,
+      required: (values) => values.__scene === 'private',
+      visible: (values) => values.__scene === 'private',
+    },
+    idField,
+    customField,
+    { ...srcField, visible: (_values) => true },
+  ]
+}
+
+function getQuickFields(action: HelpAction | null): QuickField[] | null {
+  if (!action) return null
+  const name = action.action.toLowerCase()
+
+  if (name === 'group_poke') return pokeFields('group')
+  if (name === 'friend_poke') return pokeFields('friend')
+  if (name === 'poke' || name === 'send_poke') return pokeFields('auto')
+
+  if (name === 'send_group_forward_msg') return forwardFields('group', false)
+  if (name === 'send_private_forward_msg') return forwardFields('friend', false)
+  if (name === 'send_forward_msg') return forwardFields('auto', false)
+  if (name === 'forward_group_single_msg') return forwardFields('group', true)
+  if (name === 'forward_friend_single_msg') return forwardFields('friend', true)
+
+  if (name === 'send_group_msg') {
+    return [
+      {
+        key: 'group_id',
+        label: fieldLabel('group_id'),
+        placeholder: FIELD_PLACEHOLDERS.group_id,
+        required: true,
+      },
+      {
+        key: 'message',
+        label: fieldLabel('message'),
+        widget: 'textarea',
+        placeholder: FIELD_PLACEHOLDERS.message,
+        required: true,
+        wide: true,
+      },
+    ]
+  }
+
+  if (name === 'send_private_msg') {
+    return [
+      {
+        key: 'user_id',
+        label: fieldLabel('user_id'),
+        placeholder: FIELD_PLACEHOLDERS.user_id,
+        required: true,
+      },
+      {
+        key: 'message',
+        label: fieldLabel('message'),
+        widget: 'textarea',
+        placeholder: FIELD_PLACEHOLDERS.message,
+        required: true,
+        wide: true,
+      },
+    ]
+  }
+
+  const entries = Object.entries(action.params || {})
+  if (entries.length > 6) return null
+  // 数组、嵌套对象等结构仍使用 JSON 模式，避免表单表达不完整。
+  if (entries.some(([key, hint]) => {
+    const widget = widgetForField(key, hint)
+    return widget !== 'textarea' && /数组|列表|\[\]|对象|json|array|object/i.test(hint || '')
+  })) {
+    return null
+  }
+
+  return entries.map(([key, hint]) => {
+    const widget = widgetForField(key, hint)
+    return {
+      key,
+      label: fieldLabel(key),
+      hint,
+      widget,
+      wide: widget === 'textarea',
+      required: widget !== 'boolean' && !isOptionalHint(hint),
+      placeholder: FIELD_PLACEHOLDERS[key],
+    }
+  })
+}
+
+function valuesFromParams(fields: QuickField[], params: Record<string, unknown>): QuickValues {
+  const values: QuickValues = {}
+  for (const field of fields) {
+    if (field.virtual) continue
+    const value = params?.[field.key]
+    if (field.widget === 'boolean') {
+      values[field.key] = value === true || value === 'true'
+    } else if (value == null) {
+      values[field.key] = ''
+    } else if (typeof value === 'object') {
+      values[field.key] = JSON.stringify(value)
+    } else {
+      values[field.key] = String(value)
+    }
+  }
+  if (fields.some((f) => f.key === '__scene')) {
+    values.__scene = params.group_id || params.groupId ? 'group' : 'private'
+  }
+  return values
+}
+
+function initialQuickValues(action: HelpAction, fields: QuickField[], jsonText: string): QuickValues {
+  let params: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(jsonText)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) params = parsed
+  } catch {
+    params = {}
+  }
+  const values = valuesFromParams(fields, params)
+  if (fields.some((f) => f.key === '__scene')) {
+    values.__scene = /friend|private/.test(action.action.toLowerCase()) ? 'private' : 'group'
+  }
+  return values
+}
+
+function paramsFromForm(
+  fields: QuickField[],
+  values: QuickValues,
+  validate: boolean,
+): { params?: Record<string, unknown>; error?: string } {
+  const params: Record<string, unknown> = {}
+
+  for (const field of fields) {
+    if (field.virtual) continue
+    if (field.visible && !field.visible(values)) continue
+
+    const required = typeof field.required === 'function' ? field.required(values) : !!field.required
+
+    if (field.widget === 'boolean') {
+      params[field.key] = values[field.key] === true
+      continue
+    }
+
+    const raw = values[field.key]
+    const text = raw == null ? '' : String(raw).trim()
+    if (!text) {
+      if (validate && required) return { error: `请填写${field.label}` }
+      continue
+    }
+
+    if (field.widget === 'number') {
+      const numberValue = Number(text)
+      if (!Number.isFinite(numberValue)) return { error: `${field.label}必须是数字` }
+      params[field.key] = numberValue
+    } else {
+      params[field.key] = text
+    }
+  }
+
+  return { params }
+}
+
+function errorTextFrom(value: unknown): string {
+  if (!value) return ''
+  if (typeof value === 'string') return value.split('\n')[0].trim()
+  if (typeof value === 'object') {
+    const v = value as Record<string, any>
+    return String(v.message || v.errMsg || v.error || v.stack || '').split('\n')[0].trim()
+  }
+  return String(value)
+}
+
+function kernelFailureDetail(data: any): string {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return ''
+
+  const response = data.response && typeof data.response === 'object' ? data.response : null
+  const meta = data.meta || response?.meta
+  const payload = data.payload || response?.payload
+
+  if (data.timeout === true || response?.timeout === true) {
+    return 'QQ 内核 RPC 超时：QQ 没有在限定时间内回包，通常是调用参数、peer 类型或当前 QQ 版本接口不匹配，不能视为执行成功。'
+  }
+  if (meta?.promiseStatue === 'fail') {
+    return errorTextFrom(payload) || 'QQ 内核调用失败（promiseStatue=fail）。'
+  }
+  if (payload && typeof payload === 'object') {
+    if (typeof payload.result === 'number' && payload.result !== 0) {
+      return `QQ 内核返回 result=${payload.result}${payload.errMsg ? `，${payload.errMsg}` : ''}`
+    }
+    if (typeof payload.errCode === 'number' && payload.errCode !== 0) {
+      return `QQ 内核返回 errCode=${payload.errCode}${payload.errMsg ? `，${payload.errMsg}` : ''}`
+    }
+    const message = errorTextFrom(payload.message || payload)
+    if (message && /error|failed|cannot|undefined|异常|失败/i.test(message)) return message
+  }
+  if (data.ok === false) {
+    return errorTextFrom(data.error || data.message || data.errMsg) || '桥返回 ok=false，但没有提供具体错误。'
+  }
+  if (data.status === 'failed') {
+    return errorTextFrom(data.message || data.error) || '动作返回 failed。'
+  }
+  return ''
+}
+
+function inspectActionOutcome(r: any): { cls: string; text: string; failed: boolean; detail: string } {
+  if (!r) return { cls: 'chip chip-mute', text: '无回包', failed: false, detail: '' }
+  if (r.status === 'offline') {
+    return { cls: 'chip chip-danger', text: '桥离线 / 超时', failed: true, detail: r.error || 'WebUI 未能在超时时间内连接桥。' }
+  }
+
   const retcode = typeof r.retcode === 'number' ? r.retcode : undefined
-  if (retcode === 0 || r.status === 'ok') return { cls: 'chip chip-accent', text: retcode != null ? `retcode ${retcode}` : '成功' }
-  if (retcode != null) return { cls: 'chip chip-danger', text: `retcode ${retcode}` }
-  return { cls: 'chip chip-warn', text: r.status || '未知' }
+  const topFailed = r.status === 'failed' || (retcode != null && retcode !== 0)
+  const dataDetail = kernelFailureDetail(r.data)
+
+  if (topFailed) {
+    const detail = errorTextFrom(r.message || r.error) || dataDetail || `桥返回失败（retcode ${retcode ?? 'unknown'}）。`
+    return { cls: 'chip chip-danger', text: retcode != null ? `retcode ${retcode}` : '失败', failed: true, detail }
+  }
+  if (dataDetail) {
+    return { cls: 'chip chip-danger', text: '内核未成功', failed: true, detail: dataDetail }
+  }
+  if (retcode === 0 || r.status === 'ok') {
+    return { cls: 'chip chip-accent', text: retcode != null ? `retcode ${retcode}` : '成功', failed: false, detail: '' }
+  }
+  return { cls: 'chip chip-warn', text: r.status || '未知', failed: false, detail: '' }
 }
 
 // ---------- 组件 ----------
@@ -122,6 +523,9 @@ export default function Debug() {
 
   const [jsonText, setJsonText] = useState('{}')
   const [jsonError, setJsonError] = useState('')
+  const [inputMode, setInputMode] = useState<'quick' | 'json'>('json')
+  const [quickValues, setQuickValues] = useState<QuickValues>({})
+  const [formError, setFormError] = useState('')
   const [dangerAck, setDangerAck] = useState(false)
   const [executing, setExecuting] = useState(false)
   const [resp, setResp] = useState<any>(null)
@@ -244,10 +648,21 @@ export default function Debug() {
     [catalogActions, activeName],
   )
 
+  const quickFields = useMemo(() => getQuickFields(active), [active])
+  const visibleQuickFields = useMemo(
+    () => (quickFields || []).filter((field) => !field.visible || field.visible(quickValues)),
+    [quickFields, quickValues],
+  )
+
   useEffect(() => {
     if (active) {
-      setJsonText(buildTemplate(active))
+      const template = buildTemplate(active)
+      const fields = getQuickFields(active)
+      setJsonText(template)
       setJsonError('')
+      setQuickValues(fields ? initialQuickValues(active, fields, template) : {})
+      setFormError('')
+      setInputMode(fields ? 'quick' : 'json')
       setDangerAck(false)
       setResp(null)
       setElapsedMs(null)
@@ -269,18 +684,24 @@ export default function Debug() {
     }
   }
 
-  const execute = async () => {
+  const execute = async (overrideParams?: Record<string, unknown>) => {
     if (!active || !pid || executing) return
+    if (DANGER_RE.test(active.action) && !dangerAck) return
     let params: Record<string, unknown>
-    try {
-      params = JSON.parse(jsonText || '{}')
-      if (!params || typeof params !== 'object' || Array.isArray(params)) {
-        throw new Error('参数必须是 JSON 对象')
-      }
+    if (overrideParams) {
+      params = overrideParams
       setJsonError('')
-    } catch (e: any) {
-      setJsonError('JSON 格式错误：' + (e?.message || e))
-      return
+    } else {
+      try {
+        params = JSON.parse(jsonText || '{}')
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          throw new Error('参数必须是 JSON 对象')
+        }
+        setJsonError('')
+      } catch (e: any) {
+        setJsonError('JSON 格式错误：' + (e?.message || e))
+        return
+      }
     }
     setExecuting(true)
     setResp(null)
@@ -298,13 +719,59 @@ export default function Debug() {
     }
   }
 
-  const kind = responseKind(resp)
+  const updateQuickValue = (key: string, value: QuickValue) => {
+    setQuickValues((cur) => ({ ...cur, [key]: value }))
+    setFormError('')
+  }
+
+  const switchInputMode = (next: 'quick' | 'json') => {
+    if (next === inputMode || !quickFields) return
+
+    if (next === 'quick') {
+      try {
+        const parsed = JSON.parse(jsonText || '{}')
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('参数必须是 JSON 对象')
+        }
+        setQuickValues(valuesFromParams(quickFields, parsed))
+        setFormError('')
+        setJsonError('')
+        setInputMode('quick')
+      } catch (e: any) {
+        setJsonError('JSON 格式错误：' + (e?.message || e))
+      }
+      return
+    }
+
+    const { params } = paramsFromForm(quickFields, quickValues, false)
+    setJsonText(JSON.stringify(params || {}, null, 2))
+    setJsonError('')
+    setInputMode('json')
+  }
+
+  const handleExecute = async () => {
+    if (inputMode === 'quick' && quickFields) {
+      const { params, error } = paramsFromForm(quickFields, quickValues, true)
+      if (error || !params) {
+        setFormError(error || '参数不完整')
+        return
+      }
+      setFormError('')
+      setJsonText(JSON.stringify(params, null, 2))
+      await execute(params)
+      return
+    }
+
+    await execute()
+  }
+
+  const outcome = inspectActionOutcome(resp)
   const paramEntries = active?.params ? Object.entries(active.params) : []
 
   return (
     <Section
       title="接口调试"
-      desc="当前桥运行 LuminaBot 原生 OneBot 接口，以下为桥实际注册的全部动作。"
+      desc="当前桥运行 NebulaCore 原生 OneBot 接口，以下为桥实际注册的全部动作。"
       actions={
         pid ? (
           <button type="button" className="field debug-refresh-btn" onClick={() => loadHelp(pid)} disabled={helpLoading}>
@@ -340,7 +807,7 @@ export default function Debug() {
             {node.online ? '在线' : node.reachable ? '等待登录' : '桥离线'}
           </span>
         )}
-        <span className="chip chip-brand">LuminaBot 原生 OneBot</span>
+        <span className="chip chip-brand">NebulaCore 原生 OneBot</span>
         {help?.self_id ? <span className="chip chip-mute">self_id {help.self_id}</span> : null}
       </div>
 
@@ -436,30 +903,143 @@ export default function Debug() {
                   {active.desc && <div className="row-sub" style={{ marginTop: 4 }}>{active.desc}</div>}
                 </div>
 
-                {paramEntries.length > 0 && (
-                  <div className="debug-param-hints">
-                    {paramEntries.map(([k, hint]) => (
-                      <div key={k} className="debug-param-line">
-                        <code>{k}</code>
-                        <span>{hint || '—'}</span>
-                      </div>
-                    ))}
+                {quickFields && (
+                  <div className="debug-mode-tabs" role="tablist" aria-label="参数填写方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inputMode === 'quick'}
+                      className={inputMode === 'quick' ? 'active' : ''}
+                      onClick={() => switchInputMode('quick')}
+                    >
+                      快捷填写
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inputMode === 'json'}
+                      className={inputMode === 'json' ? 'active' : ''}
+                      onClick={() => switchInputMode('json')}
+                    >
+                      JSON 参数
+                    </button>
                   </div>
                 )}
 
-                <label className="field-label-block">
-                  <span className="field-label-head">
-                    <span className="field-label">请求参数 JSON</span>
-                    <button type="button" className="debug-link-btn" onClick={formatJson}>格式化</button>
-                  </span>
-                  <textarea
-                    className="field mono debug-json"
-                    spellCheck={false}
-                    value={jsonText}
-                    onChange={(e) => setJsonText(e.target.value)}
-                  />
-                </label>
-                {jsonError && <div className="text-danger" style={{ fontSize: 11.5 }}>{jsonError}</div>}
+                {inputMode === 'quick' && quickFields ? (
+                  <form
+                    className="debug-quick-form"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      void handleExecute()
+                    }}
+                  >
+                    {visibleQuickFields.length === 0 ? (
+                      <div className="debug-quick-empty">该接口无需填写参数，可直接执行。</div>
+                    ) : (
+                      <div className="debug-quick-grid">
+                        {visibleQuickFields.map((field) => {
+                          const required = typeof field.required === 'function'
+                            ? field.required(quickValues)
+                            : !!field.required
+                          const booleanValue = quickValues[field.key] === true
+                          return (
+                            <label
+                              key={field.key}
+                              className={[
+                                'debug-quick-field',
+                                field.widget === 'textarea' || field.wide ? 'is-wide' : '',
+                                field.widget === 'boolean' ? 'is-boolean' : '',
+                              ].filter(Boolean).join(' ')}
+                            >
+                              {field.widget === 'boolean' ? (
+                                <>
+                                  <input
+                                    type="checkbox"
+                                    checked={booleanValue}
+                                    disabled={executing}
+                                    onChange={(e) => updateQuickValue(field.key, e.target.checked)}
+                                  />
+                                  <span className="debug-quick-boolean-label">{field.label}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="debug-quick-label">
+                                    <span>
+                                      {field.label}
+                                      {required && <em className="debug-required">*</em>}
+                                    </span>
+                                    {field.hint && <span className="debug-quick-hint">{field.hint}</span>}
+                                  </span>
+                                  {field.widget === 'select' ? (
+                                    <select
+                                      className="field debug-quick-control"
+                                      value={String(quickValues[field.key] ?? '')}
+                                      disabled={executing}
+                                      onChange={(e) => updateQuickValue(field.key, e.target.value)}
+                                    >
+                                      {field.options?.map((option) => (
+                                        <option key={option.value} value={option.value}>{option.label}</option>
+                                      ))}
+                                    </select>
+                                  ) : field.widget === 'textarea' ? (
+                                    <textarea
+                                      className="field debug-quick-control debug-quick-textarea"
+                                      value={String(quickValues[field.key] ?? '')}
+                                      placeholder={field.placeholder}
+                                      spellCheck={false}
+                                      disabled={executing}
+                                      onChange={(e) => updateQuickValue(field.key, e.target.value)}
+                                    />
+                                  ) : (
+                                    <input
+                                      className="field debug-quick-control"
+                                      type={field.widget === 'number' ? 'number' : 'text'}
+                                      value={String(quickValues[field.key] ?? '')}
+                                      placeholder={field.placeholder}
+                                      spellCheck={false}
+                                      disabled={executing}
+                                      onChange={(e) => updateQuickValue(field.key, e.target.value)}
+                                    />
+                                  )}
+                                </>
+                              )}
+                            </label>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {formError && <div className="text-danger" style={{ fontSize: 11.5 }}>{formError}</div>}
+                    <button type="submit" hidden tabIndex={-1} aria-hidden="true" />
+                  </form>
+                ) : (
+                  <>
+                    {paramEntries.length > 0 && (
+                      <div className="debug-param-hints">
+                        {paramEntries.map(([k, hint]) => (
+                          <div key={k} className="debug-param-line">
+                            <code>{k}</code>
+                            <span>{hint || '—'}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <label className="field-label-block">
+                      <span className="field-label-head">
+                        <span className="field-label">请求参数 JSON</span>
+                        <button type="button" className="debug-link-btn" onClick={formatJson}>格式化</button>
+                      </span>
+                      <textarea
+                        className="field mono debug-json"
+                        spellCheck={false}
+                        value={jsonText}
+                        onChange={(e) => setJsonText(e.target.value)}
+                      />
+                    </label>
+                    {jsonError && <div className="text-danger" style={{ fontSize: 11.5 }}>{jsonError}</div>}
+                  </>
+                )}
 
                 {write && (
                   <div className={danger ? 'warn-box debug-danger-box' : 'debug-write-note'}>
@@ -481,7 +1061,7 @@ export default function Debug() {
                 )}
 
                 <div className="field-row">
-                  <mdui-button variant="filled" onClick={execute} disabled={!canExecute}>
+                  <mdui-button variant="filled" onClick={() => void handleExecute()} disabled={!canExecute}>
                     {executing ? '执行中…' : '执行请求'}
                   </mdui-button>
                   {danger && !dangerAck && (
@@ -490,8 +1070,15 @@ export default function Debug() {
                   {elapsedMs != null && (
                     <span className="chip chip-mute">耗时 {elapsedMs} ms</span>
                   )}
-                  {resp && <span className={kind.cls}>{kind.text}</span>}
+                  {resp && <span className={outcome.cls}>{outcome.text}</span>}
                 </div>
+
+                {outcome.failed && outcome.detail && (
+                  <div className="warn-box debug-action-error">
+                    <div className="debug-action-error-title">动作未被 QQ 内核确认成功</div>
+                    <div className="debug-action-error-detail">{outcome.detail}</div>
+                  </div>
+                )}
 
                 {resp && (
                   <label className="field-label-block">

@@ -150,9 +150,9 @@ export default function App() {
       />
       <aside className={`sidebar ${navOpen ? 'nav-open' : ''}`}>
         <div className="brand">
-          <span className="brand-logo">L</span>
+          <span className="brand-logo">N</span>
           <span className="flex-1">
-            <span className="brand-title">LuminaBot</span>
+            <span className="brand-title">NebulaCore</span>
             <span className="brand-sub">0.0.2-beta · OneBot v11</span>
           </span>
         </div>

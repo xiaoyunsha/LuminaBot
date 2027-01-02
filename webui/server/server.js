@@ -1,4 +1,4 @@
-// LuminaBot 本地控制服务：进程管理、注入、日志、桥代理和静态资源。仅使用 Node 标准库。
+// NebulaCore 本地控制服务：进程管理、注入、日志、桥代理和静态资源。仅使用 Node 标准库。
 'use strict';
 
 const http = require('http');
@@ -14,6 +14,10 @@ const OUT = path.join(ROOT, 'out');
 const APP_DIST = path.join(__dirname, '..', 'app', 'dist');
 const PORT = Number(process.env.WEBUI_PORT || 8898);
 const BRIDGE = process.env.BRIDGE_URL || 'http://127.0.0.1:8899';
+// simple：只输出业务消息；debug：输出原始事件、桥日志和文件日志。
+const CONSOLE_DEBUG = /^(debug|verbose|raw|all)$/i.test(
+  process.env.LUMINA_CONSOLE_MODE || process.env.WEBUI_CONSOLE_MODE || ''
+);
 
 // QQ.exe 路径由 resolveQqExe() 探测，不写死安装目录。
 const INJECTOR = path.join(OUT, 'Injector.exe');
@@ -77,6 +81,18 @@ function listQqProcesses(force = false) {
 
   procCache = { at: now, data: result };
   return result;
+}
+
+function isRunningQqMainPid(pid) {
+  return listQqProcesses(true).some((p) => p.pid === pid);
+}
+
+function killQqProcessTree(pid) {
+  const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  return execFileSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
+    encoding: 'utf8',
+    maxBuffer: 2 * 1024 * 1024,
+  });
 }
 
 // 自动探测 QQNT 安装路径并缓存。优先级：环境变量 > 常见安装目录 > 运行中进程主模块 > 注册表卸载项；都找不到返回 null。
@@ -198,6 +214,7 @@ const DEFAULT_CONFIG = Object.freeze({
   reverseWsUrl: 'ws://127.0.0.1:6199/ws',
   token: '',
   heartbeatMs: 10000,
+  forwardRelay: '',
 });
 
 function readNodeConfig(uin) {
@@ -222,6 +239,13 @@ function sanitizeConfig(body) {
   if (body.heartbeatMs !== undefined) {
     const n = Number(body.heartbeatMs);
     cfg.heartbeatMs = Number.isFinite(n) ? Math.min(600000, Math.max(3000, Math.round(n))) : DEFAULT_CONFIG.heartbeatMs;
+  }
+  if (body.forwardRelay !== undefined) {
+    const relay = String(body.forwardRelay || '').trim();
+    if (relay && !/^(\d{5,12}|u_[A-Za-z0-9_-]{4,})$/.test(relay)) {
+      throw new Error('合并转发中转账号需为 QQ 号或 u_ 开头的 uid，留空表示回退到目标会话中转');
+    }
+    cfg.forwardRelay = relay;
   }
   if (cfg.reverseEnabled && cfg.reverseWsUrl && !/^wss?:\/\//.test(cfg.reverseWsUrl)) {
     throw new Error('反向 WS 地址需以 ws:// 或 wss:// 开头');
@@ -417,7 +441,187 @@ function readLogTail(file, lines = 400) {
   return { name: safe.name, lines: arr.slice(-lines), total: arr.length };
 }
 
-// ---------- 桥日志同步到 cmd 控制台 ----------
+// ---------- 普通控制台事件摘要 ----------
+function consoleTimestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function cleanConsoleText(value, max = 160) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function cardSummary(raw, fallback = '卡片') {
+  let card = raw;
+  if (typeof raw === 'string') {
+    try { card = JSON.parse(raw); } catch { return `[${fallback}]`; }
+  }
+  if (!card || typeof card !== 'object') return `[${fallback}]`;
+  const title = cleanConsoleText(
+    card?.meta?.music?.title ||
+    card?.meta?.news?.title ||
+    card?.meta?.music?.desc ||
+    card?.prompt ||
+    card?.desc ||
+    card?.title ||
+    '',
+    60
+  );
+  return title ? `[${fallback}:${title}]` : `[${fallback}]`;
+}
+
+function segmentSummary(seg) {
+  if (seg == null) return '';
+  if (typeof seg === 'string') return cleanConsoleText(seg, 120);
+
+  const d = seg.data || seg;
+  switch (seg.type) {
+    case 'text':
+      return cleanConsoleText(d.text || '', 160);
+    case 'at':
+      if (String(d.qq) === 'all' || String(d.qq) === '0' || d.all === true) return '@全体成员';
+      return '@' + cleanConsoleText(d.name || d.nickname || d.qq || d.uid || '成员', 40);
+    case 'face':
+    case 'marketface':
+      return '[表情]';
+    case 'image':
+      return '[图片]';
+    case 'record':
+    case 'voice':
+      return '[语音]';
+    case 'video':
+      return '[视频]';
+    case 'file':
+      return `[文件:${cleanConsoleText(d.name || d.file_name || '未命名', 60)}]`;
+    case 'reply':
+      return '[回复]';
+    case 'forward':
+    case 'forward_msg':
+    case 'node':
+      return d.title ? `[合并转发:${cleanConsoleText(d.title, 50)}]` : '[合并转发]';
+    case 'json':
+      return cardSummary(d.data || d.json, 'JSON卡片');
+    case 'ark':
+      return cardSummary(d.data || d.ark, 'ARK卡片');
+    case 'xml':
+      return '[XML卡片]';
+    case 'music':
+      return cardSummary(d.data || d, '音乐卡片');
+    case 'contact':
+      return '[名片]';
+    case 'location':
+      return '[位置]';
+    case 'poke':
+    case 'nudge':
+      return '[戳一戳]';
+    case 'redbag':
+      return '[红包]';
+    case 'dice':
+      return '[骰子]';
+    case 'rps':
+      return '[猜拳]';
+    case 'share':
+      return `[分享:${cleanConsoleText(d.title || d.url || '', 50)}]`;
+    default:
+      return seg.type ? `[${seg.type}]` : '';
+  }
+}
+
+function summarizeRawMessage(raw) {
+  const text = String(raw || '');
+  if (!text) return '';
+  return cleanConsoleText(
+    text
+      .replace(/\[CQ:at[^\]]*qq=all[^\]]*\]/gi, '@全体成员')
+      .replace(/\[CQ:at[^\]]*\]/gi, '@成员')
+      .replace(/\[CQ:image[^\]]*\]/gi, '[图片]')
+      .replace(/\[CQ:record[^\]]*\]/gi, '[语音]')
+      .replace(/\[CQ:video[^\]]*\]/gi, '[视频]')
+      .replace(/\[CQ:face[^\]]*\]/gi, '[表情]')
+      .replace(/\[CQ:forward[^\]]*\]/gi, '[合并转发]')
+      .replace(/\[CQ:(?:json|ark|xml|music|share|redbag|contact|location)[^\]]*\]/gi, '[卡片/分享]')
+      .replace(/\[CQ:[^\]]+\]/g, '[消息]'),
+    180
+  );
+}
+
+function messageSummary(ev) {
+  if (Array.isArray(ev.message)) {
+    const text = ev.message.map(segmentSummary).filter(Boolean).join('');
+    if (text) return text;
+  }
+  const raw = summarizeRawMessage(ev.raw_message);
+  return raw || '[非文本消息]';
+}
+
+function actorLabel(ev, idKey = 'user_id') {
+  const sender = ev.sender || {};
+  const id = sender.user_id ?? ev[idKey] ?? ev.operator_id ?? ev.target_id ?? '';
+  const name = sender.card || sender.nickname || ev.nickname || ev.raw_info?.nickname || '';
+  return name ? `${cleanConsoleText(name, 40)}(${id || '未知QQ'})` : `QQ(${id || '未知'})`;
+}
+
+function groupTargetLabel(ev) {
+  const groupName = ev.group_name || ev.group?.group_name || '';
+  const groupId = ev.group_id ?? ev.group_code ?? '';
+  return `群消息${groupName ? `「${cleanConsoleText(groupName, 40)}」` : ''}[${groupId || '未知群号'}]`;
+}
+
+function formatMessageConsole(ev) {
+  const target = ev.message_type === 'group' ? groupTargetLabel(ev) : '私信消息';
+  return `消息 - ${actorLabel(ev)} - ${target}: ${messageSummary(ev)}`;
+}
+
+function formatNoticeConsole(ev) {
+  const noticeType = ev.notice_type || '';
+  const subType = ev.sub_type || '';
+  const where = ev.group_id ? `群聊[${ev.group_id}]` : '私聊';
+
+  if (noticeType === 'notify' && subType === 'poke') {
+    const target = ev.target_id ?? ev.raw_info?.receiver_uid ?? '未知';
+    const action = cleanConsoleText(ev.raw_info?.action || '', 20);
+    return `戳一戳 - ${actorLabel(ev)} - ${where} -> QQ(${target})${action ? ` ${action}` : ''}`;
+  }
+
+  const labels = {
+    group_increase: '成员入群',
+    group_decrease: '成员退群',
+    group_ban: '群禁言变更',
+    group_admin: '管理员变更',
+    group_upload: '群文件上传',
+    group_recall: '群消息撤回',
+    friend_recall: '私聊消息撤回',
+    friend_add: '好友添加',
+    friend_added: '好友添加',
+    group_card: '群名片变更',
+    group_notify: '群通知',
+  };
+  const label = labels[noticeType] || labels[subType] || '';
+  if (!label) return null;
+  return `通知 - ${actorLabel(ev)} - ${where}: ${label}`;
+}
+
+function formatRequestConsole(ev) {
+  const where = ev.request_type === 'group'
+    ? `群[${ev.group_id || ''}]${ev.sub_type === 'invite' ? '邀请' : '入群申请'}`
+    : '好友申请';
+  const comment = cleanConsoleText(ev.comment || ev.raw_info?.comment || '', 80);
+  return `请求 - ${actorLabel(ev)} - ${where}${comment ? `: ${comment}` : ''}`;
+}
+
+function formatConsoleEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  if (ev.post_type === 'message' || ev.post_type === 'message_sent') return formatMessageConsole(ev);
+  if (ev.post_type === 'notice') return formatNoticeConsole(ev);
+  if (ev.post_type === 'request') return formatRequestConsole(ev);
+  if (ev.post_type === 'meta_event' && ev.meta_event_type === 'lifecycle') {
+    return `系统 - 桥生命周期: ${ev.sub_type || 'connect'}`;
+  }
+  return null;
+}
+
+// ---------- 桥日志同步到 cmd 控制台（仅调试模式） ----------
 const logOffset = new Map(); // 每个日志文件已读字节偏移
 const LOG_TAIL_INTERVAL = 2500;
 
@@ -456,13 +660,15 @@ function tailLogsToConsole() {
   }
 }
 
-// 启动时先把偏移定位到文件末尾，防止一次性刷出整份历史日志
-try {
-  for (const f of collectLogFiles()) {
-    try { logOffset.set(f.path, fs.statSync(f.path).size); } catch { /* ignore */ }
-  }
-} catch { /* ignore */ }
-setInterval(tailLogsToConsole, LOG_TAIL_INTERVAL).unref();
+if (CONSOLE_DEBUG) {
+  // 启动时先把偏移定位到文件末尾，防止一次性刷出整份历史日志
+  try {
+    for (const f of collectLogFiles()) {
+      try { logOffset.set(f.path, fs.statSync(f.path).size); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  setInterval(tailLogsToConsole, LOG_TAIL_INTERVAL).unref();
+}
 
 // ---------- 日志打包下载（零依赖 store ZIP，无压缩，CRC32） ----------
 const CRC_TABLE = (() => {
@@ -614,6 +820,13 @@ function wsDecodeFrames(buf, onText) {
 }
 
 function pushEvent(ev) {
+  if (CONSOLE_DEBUG) {
+    try { console.log(`[event] ${JSON.stringify(ev)}`); } catch { console.log('[event] <unserializable>'); }
+  } else {
+    const line = formatConsoleEvent(ev);
+    if (line) console.log(`[${consoleTimestamp()}] ${line}`);
+  }
+
   eventBuffer.push(ev);
   if (eventBuffer.length > WS_EVENT_BUFFER) eventBuffer.splice(0, eventBuffer.length - WS_EVENT_BUFFER);
   const frame = wsEncodeText(JSON.stringify(ev), false);
@@ -653,7 +866,11 @@ function connectBridgeWs() {
       if (!/^HTTP\/1\.1 101/.test(head)) { sock.destroy(); return; }
       handshake = true;
       bridgeWsAlive = true;
-      console.log(`[ws] bridge connected 127.0.0.1:${port}, broadcasting events`);
+      if (CONSOLE_DEBUG) {
+        console.log(`[ws] bridge connected 127.0.0.1:${port}, broadcasting events`);
+      } else {
+        console.log(`[${consoleTimestamp()}] 桥连接成功，等待消息事件...`);
+      }
     }
     const { ctl, rest } = wsDecodeFrames(buf, (text) => {
       let ev;
@@ -843,6 +1060,36 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, { ok: r.code === 0, code: r.code, stdout: r.stdout, stderr: r.stderr, bridgePort: resolveBridgePort() });
     }
 
+    if (p === '/api/kill-qq' && req.method === 'POST') {
+      const body = await readBody(req);
+      const pid = Number(body && body.pid);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        return sendJson(res, { ok: false, error: '缺少有效的 QQ PID' }, 400);
+      }
+      if (!isRunningQqMainPid(pid)) {
+        invalidateProcCache();
+        return sendJson(res, { ok: false, error: '该 PID 不是运行中的 QQ 主进程，或进程已退出' }, 404);
+      }
+
+      let stdout = '';
+      let stderr = '';
+      try {
+        stdout = killQqProcessTree(pid);
+      } catch (e) {
+        stdout = e.stdout ? String(e.stdout) : '';
+        stderr = e.stderr ? String(e.stderr) : (e.message || String(e));
+        invalidateProcCache();
+        // taskkill 在进程刚好退出时也可能返回非零；复查一次，已退出按成功处理。
+        if (!isRunningQqMainPid(pid)) {
+          return sendJson(res, { ok: true, pid, stdout, stderr, exitedDuringKill: true });
+        }
+        return sendJson(res, { ok: false, pid, error: '终止 QQ 失败', stdout, stderr }, 500);
+      }
+
+      invalidateProcCache();
+      return sendJson(res, { ok: true, pid, stdout, stderr });
+    }
+
     if (p === '/api/logs' && req.method === 'GET') {
       if (url.searchParams.get('file')) {
         return sendJson(res, readLogTail(url.searchParams.get('file')));
@@ -948,8 +1195,12 @@ process.on('SIGTERM', () => { ejectOnExit(); process.exit(143); });
 process.on('exit', ejectOnExit);
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`LuminaBot WebUI: http://127.0.0.1:${PORT}`);
-  console.log(`Bridge: ${BRIDGE}`);
+  if (CONSOLE_DEBUG) {
+    console.log(`NebulaCore WebUI [debug]: http://127.0.0.1:${PORT}`);
+    console.log(`Bridge: ${BRIDGE}`);
+  } else {
+    console.log(`[${consoleTimestamp()}] NebulaCore WebUI 已启动：http://127.0.0.1:${PORT}`);
+  }
   attachBrowserWs(server);
   connectBridgeWs();
 });

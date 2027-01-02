@@ -1,6 +1,6 @@
 import Section from '../components/Section'
 
-const BOT_NAME = 'LuminaBot'
+const BOT_NAME = 'NebulaCore'
 const BOT_VERSION = '0.0.2-beta'
 const GROUP_NAME = '小云鲨交流群-罗小黑聚集地'
 const GROUP_ID = '1092075510'
@@ -12,7 +12,7 @@ const META = [
   { label: '运行平台', value: 'Windows', mono: false },
 ]
 
-// 创建 GitHub 仓库后填入，例如 'https://github.com/<owner>/LuminaBot'
+// 创建 GitHub 仓库后填入，例如 'https://github.com/<owner>/NebulaCore'
 // 留空时反馈区只显示文字说明，不显示跳转按钮
 const REPO_URL = ''
 
@@ -22,7 +22,7 @@ export default function About() {
       <Section title={BOT_NAME} desc={`OneBot v11 桥接 · ${BOT_VERSION}`}>
         <div className="about-body">
           <p className="about-desc">
-            LuminaBot 是一款面向 Windows 的本地 QQ 桥接工具：将桥注入运行中的 QQ
+            NebulaCore 是一款面向 Windows 的本地 QQ 桥接工具：将桥注入运行中的 QQ
             进程后，通过 HTTP 与 WebSocket 对外提供 OneBot v11
             接口，方便接入自定义机器人与自动化流程。当前为 beta 版本，仍在持续完善。
           </p>

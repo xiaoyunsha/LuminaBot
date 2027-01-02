@@ -1,4 +1,4 @@
-// LuminaBot 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
+// NebulaCore 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
 // 编译成 CommonJS JS 供 QQ 内置 Node 加载。
 import http = require('http');
 import net = require('net');
@@ -46,6 +46,53 @@ function parseJsonSafe(text: string): unknown {
     '"$1":"$2"'
   );
   return JSON.parse(safe);
+}
+
+function errorText(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') return value.split('\n')[0].trim();
+  if (typeof value === 'object') {
+    const v = value as Record<string, unknown>;
+    return errorText(v.message || v.errMsg || v.error || v.stack);
+  }
+  return String(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+// 部分桥 handler 会把内核失败包在 data 里返回；统一识别，避免 OneBot 外层仍报 retcode=0。
+function actionFailureMessage(data: unknown): string | null {
+  const d = asRecord(data);
+  if (!d) return null;
+  const response = asRecord(d.response);
+  const meta = asRecord(d.meta) || asRecord(response?.meta);
+  const payload = asRecord(d.payload) || asRecord(response?.payload);
+
+  if (d.timeout === true || response?.timeout === true) {
+    return 'QQ kernel RPC timeout';
+  }
+  if (meta?.promiseStatue === 'fail') {
+    return errorText(payload) || 'QQ kernel call failed';
+  }
+  if (payload) {
+    if (typeof payload.result === 'number' && payload.result !== 0) {
+      return `QQ kernel result=${payload.result}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+    }
+    if (typeof payload.errCode === 'number' && payload.errCode !== 0) {
+      return `QQ kernel errCode=${payload.errCode}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+    }
+  }
+  if (d.ok === false) {
+    return errorText(d.error || d.message || d.errMsg) || 'action returned ok=false';
+  }
+  if (d.status === 'failed') {
+    return errorText(d.message || d.error) || 'action returned failed';
+  }
+  return null;
 }
 
 function acceptKey(key: string): string {
@@ -137,6 +184,8 @@ class OneBotServer {
   private hideMainWindow = false;
   private hideTray = false;
   private headless = false;
+  // 自定义内容节点的合并转发中转账号（QQ号或 uid）：中间记录会先发到该私聊再撤回，避免污染目标会话
+  private forwardRelay = '';
 
   constructor(opts: OneBotOptions = {}) {
     this.port = opts.port || 8899;
@@ -177,10 +226,19 @@ class OneBotServer {
     if (event.meta_event_type !== 'heartbeat') log('broadcast ' + text.slice(0, 200));
   }
 
-  reply(ws: net.Socket, echo: unknown, data: unknown, status = 'ok', retcode = 0): void {
+  reply(
+    ws: net.Socket,
+    echo: unknown,
+    data: unknown,
+    status = 'ok',
+    retcode = 0,
+    message = '',
+  ): void {
     const masked = ws === this.reverse; // 反向 WS：客户端→服务端帧必须掩码
     try {
-      ws.write(encodeText(JSON.stringify({ status, retcode, data, echo }), masked));
+      const envelope: Record<string, unknown> = { status, retcode, data, echo };
+      if (message) envelope.message = message;
+      ws.write(encodeText(JSON.stringify(envelope), masked));
     } catch {
       /* ignore */
     }
@@ -190,14 +248,16 @@ class OneBotServer {
     const { action, params = {}, echo } = payload;
     const h = this.actions.get(action);
     if (!h) {
-      return this.reply(ws, echo, { message: 'unknown action' }, 'failed', 1404);
+      return this.reply(ws, echo, null, 'failed', 1404, 'unknown action');
     }
     try {
       const data = await h(params);
-      this.reply(ws, echo, data);
+      const failure = actionFailureMessage(data);
+      if (failure) this.reply(ws, echo, data, 'failed', 1200, failure);
+      else this.reply(ws, echo, data);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
-      this.reply(ws, echo, { message: msg }, 'failed', 1200);
+      this.reply(ws, echo, null, 'failed', 1200, msg);
     }
   }
 
@@ -348,19 +408,24 @@ class OneBotServer {
           const params = (p.params || {}) as Params;
           const h = this.actions.get(action);
           if (!h) {
-            return res.end(JSON.stringify({ status: 'failed', retcode: 1404, data: { message: 'unknown action' }, echo: p.echo }));
+            return res.end(JSON.stringify({ status: 'failed', retcode: 1404, message: 'unknown action', data: null, echo: p.echo }));
           }
           try {
             const data = await h(params);
-            res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+            const failure = actionFailureMessage(data);
+            if (failure) {
+              res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: failure, data, echo: p.echo }));
+            } else {
+              res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+            }
           } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : String(e);
-            res.end(JSON.stringify({ status: 'failed', retcode: 1200, data: { message: msg }, echo: p.echo }));
+            res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: msg, data: null, echo: p.echo }));
           }
         });
         return;
       }
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'luminabot-selfmade', port: this.port } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'nebulacore-selfmade', port: this.port } }));
     });
 
     server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket) => {
@@ -486,6 +551,7 @@ class OneBotServer {
     if (cfg.hideMainWindow !== undefined) this.hideMainWindow = !!cfg.hideMainWindow;
     if (cfg.hideTray !== undefined) this.hideTray = !!cfg.hideTray;
     if (cfg.headless !== undefined) this.headless = !!cfg.headless;
+    if (cfg.forwardRelay !== undefined) this.forwardRelay = String(cfg.forwardRelay || '').trim();
     // 未传反向字段时保留当前连接
     if (cfg.reverseEnabled !== undefined || cfg.reverseWsUrl !== undefined) {
       let url: string;
@@ -519,6 +585,7 @@ class OneBotServer {
       hideMainWindow: this.hideMainWindow,
       hideTray: this.hideTray,
       headless: this.headless,
+      forwardRelay: this.forwardRelay,
       clients: this.clients.size,
       port: this.port,
     };

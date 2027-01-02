@@ -70,6 +70,14 @@ export function reinject(pid: number): Promise<{ ok: boolean; code: number; stdo
   })
 }
 
+export function killQq(pid: number): Promise<{ ok: boolean; pid: number; stdout?: string; stderr?: string; error?: string }> {
+  return json('/api/kill-qq', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pid }),
+  })
+}
+
 export interface LogFile {
   name: string
   dir: string
@@ -112,6 +120,8 @@ export interface NodeConfig {
   reverseWsUrl: string
   token: string
   heartbeatMs: number
+  /** 自定义内容节点的合并转发中转账号（QQ 号或 uid），留空则退回目标会话自身中转 */
+  forwardRelay?: string
 }
 
 export interface LoginAccount {

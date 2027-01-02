@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import Section from './Section'
-import { getProcesses, getNodes, launchQq, inject, reinject, bridge, type QqProcess, type NodeInfo, type LoginAccount, type LoginMethod } from '../api'
+import { getProcesses, getNodes, launchQq, inject, reinject, killQq, bridge, type QqProcess, type NodeInfo, type LoginAccount, type LoginMethod } from '../api'
 import { readCache, writeCache } from '../cache'
 
 function RefreshIcon() {
@@ -63,10 +63,12 @@ function LoginCard({
   node,
   onBusy,
   onReload,
+  onKill,
 }: {
   node: NodeInfo
   onBusy: (busy: boolean) => void
   onReload: () => void
+  onKill: (pid: number) => void
 }) {
   const [accountUin, setAccountUin] = useState(node.uin || '')
   const [password, setPassword] = useState('')
@@ -118,6 +120,16 @@ function LoginCard({
             <mdui-button variant="outlined" disabled={busy} onClick={() => run('refresh_qr', {})}>
               刷新二维码
             </mdui-button>
+            {node.headless === true && (
+              <mdui-button
+                variant="outlined"
+                className="kill-qq-button"
+                disabled={busy}
+                onClick={() => onKill(node.pid)}
+              >
+                终止 QQ
+              </mdui-button>
+            )}
           </div>
         </div>
 
@@ -201,6 +213,10 @@ export default function ProcessPanel({
   const [launchPid, setLaunchPid] = useState<number | null>(null)
   const [launchNode, setLaunchNode] = useState<NodeInfo | null>(null)
   const [qrBusy, setQrBusy] = useState(false)
+  const [killPid, setKillPid] = useState<number | null>(null)
+  const [killFromLaunch, setKillFromLaunch] = useState(false)
+  const [killBusy, setKillBusy] = useState(false)
+  const [killError, setKillError] = useState('')
   const dialogRef = useRef<any>(null)
   const knownPidsRef = useRef<Set<number>>(new Set())
   const successTimerRef = useRef<number | null>(null)
@@ -366,6 +382,44 @@ export default function ProcessPanel({
     }
   }
 
+  const requestKillQq = (pid: number, fromLaunch = false) => {
+    if (!pid || killBusy) return
+    setKillPid(pid)
+    setKillFromLaunch(fromLaunch)
+    setKillError('')
+  }
+
+  const cancelKillQq = () => {
+    if (killBusy) return
+    setKillPid(null)
+    setKillFromLaunch(false)
+    setKillError('')
+  }
+
+  const confirmKillQq = async () => {
+    if (killPid == null || killBusy) return
+    setKillBusy(true)
+    reportBusy(true)
+    setKillError('')
+    try {
+      const r = await killQq(killPid)
+      if (!r?.ok) throw new Error(r?.error || '终止失败')
+      const fromLaunch = killFromLaunch
+      setKillPid(null)
+      setKillFromLaunch(false)
+      if (fromLaunch) {
+        setDialogOpen(false)
+        resetLaunchState()
+      }
+      await load()
+    } catch (e) {
+      setKillError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setKillBusy(false)
+      reportBusy(false)
+    }
+  }
+
   const run = async (pid: number, fn: (pid: number) => Promise<any>) => {
     reportBusy(true)
     setTarget(pid)
@@ -412,7 +466,7 @@ export default function ProcessPanel({
             <span className="flex-1">账号</span>
             <span className="row-col" style={{ width: 72 }}>PID</span>
             <span className="row-col" style={{ width: 56 }}>运行</span>
-            <span className="row-col" style={{ width: 130 }}>操作</span>
+            <span className="row-col" style={{ width: 204 }}>操作</span>
           </div>
           <ul className="row-list">
             {procs.map((p) => {
@@ -421,6 +475,8 @@ export default function ProcessPanel({
               // 是否接入只认桥节点状态，不用全局账号/在线状态回退，避免旧状态残留误标
               const live = !!node?.online
               const reachable = !!node?.reachable
+              const headlessInstance = node?.headless === true
+                || (launchPid === p.pid && mode === 'headless')
               const name = node?.nickname || (uin ? `QQ ${uin}` : '未匹配账号')
               const badge = live
                 ? { text: '已接入', cls: 'chip chip-accent' }
@@ -451,7 +507,7 @@ export default function ProcessPanel({
                       {live ? '在线' : uin ? '待注入' : '—'}
                     </span>
 
-                    <div className="row-actions" style={{ width: 130 }}>
+                    <div className="row-actions process-row-actions" style={{ width: 204 }}>
                       <mdui-button
                         variant="filled"
                         onClick={() => run(p.pid, inject)}
@@ -468,10 +524,26 @@ export default function ProcessPanel({
                       >
                         {busy && target === p.pid ? '重载中' : '重载'}
                       </mdui-button>
+                      {headlessInstance && (
+                        <mdui-button
+                          variant="outlined"
+                          className="kill-qq-button"
+                          disabled={busy || killBusy}
+                          onClick={() => requestKillQq(p.pid)}
+                          title="强制结束该无头 QQ 进程"
+                        >
+                          终止
+                        </mdui-button>
+                      )}
                     </div>
                   </li>
                   {reachable && !live && node && node.headless !== false && (
-                    <LoginCard node={node} onBusy={reportBusy} onReload={load} />
+                    <LoginCard
+                      node={node}
+                      onBusy={reportBusy}
+                      onReload={load}
+                      onKill={(pid) => requestKillQq(pid)}
+                    />
                   )}
                 </Fragment>
               )
@@ -595,9 +667,19 @@ export default function ProcessPanel({
             )}
             <div className="launch-qr-phase">{phaseText(launchNode.phase)}</div>
             {launchError && <div className="launch-qr-error">{launchError}</div>}
-            <mdui-button variant="outlined" disabled={qrBusy} onClick={refreshLaunchQr}>
-              {qrBusy ? '刷新中' : '刷新二维码'}
-            </mdui-button>
+            <div className="launch-qr-actions">
+              <mdui-button variant="outlined" disabled={qrBusy || killBusy} onClick={refreshLaunchQr}>
+                {qrBusy ? '刷新中' : '刷新二维码'}
+              </mdui-button>
+              <mdui-button
+                variant="outlined"
+                className="kill-qq-button"
+                disabled={qrBusy || killBusy}
+                onClick={() => requestKillQq(launchNode?.pid ?? launchPid ?? 0, true)}
+              >
+                终止 QQ
+              </mdui-button>
+            </div>
             <div className="launch-qr-tip">使用手机 QQ 扫码并确认登录；关闭窗口不会结束 QQ 进程。</div>
           </div>
         )}
@@ -634,6 +716,34 @@ export default function ProcessPanel({
               <mdui-button variant="filled" onClick={startHeadless}>重试</mdui-button>
             </>
           )}
+        </div>
+      </mdui-dialog>,
+      document.body,
+    )}
+
+    {createPortal(
+      <mdui-dialog
+        open={killPid != null}
+        headline="终止无头 QQ？"
+        closeOnEsc={false}
+        closeOnOverlayClick={false}
+      >
+        <div className="dialog-body">
+          <div className="kill-confirm-box">
+            将强制结束 QQ 进程 PID {killPid ?? ''} 及其子进程。未保存的窗口状态可能丢失，终止后需要重新启动该无头实例。
+          </div>
+          {killError && <div className="launch-qr-error">{killError}</div>}
+        </div>
+        <div slot="action" className="dialog-actions">
+          <mdui-button variant="text" disabled={killBusy} onClick={cancelKillQq}>取消</mdui-button>
+          <mdui-button
+            variant="filled"
+            className="kill-qq-confirm-button"
+            disabled={killBusy}
+            onClick={() => void confirmKillQq()}
+          >
+            {killBusy ? '终止中…' : '确认终止'}
+          </mdui-button>
         </div>
       </mdui-dialog>,
       document.body,

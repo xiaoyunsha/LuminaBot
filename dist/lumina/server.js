@@ -1,7 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.OneBotServer = void 0;
-// LuminaBot 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
+// NebulaCore 原生 OneBot 11 服务端（HTTP + 正向/反向 WebSocket），运行时零第三方依赖。
 // 编译成 CommonJS JS 供 QQ 内置 Node 加载。
 const http = require("http");
 const net = require("net");
@@ -44,6 +44,52 @@ const log = (s) => {
 function parseJsonSafe(text) {
     const safe = String(text).replace(/"(message_id|message_seq|id|reply_msg_id|msg_id)"\s*:\s*(\d{15,})/g, '"$1":"$2"');
     return JSON.parse(safe);
+}
+function errorText(value) {
+    if (!value)
+        return '';
+    if (typeof value === 'string')
+        return value.split('\n')[0].trim();
+    if (typeof value === 'object') {
+        const v = value;
+        return errorText(v.message || v.errMsg || v.error || v.stack);
+    }
+    return String(value);
+}
+function asRecord(value) {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? value
+        : null;
+}
+// 部分桥 handler 会把内核失败包在 data 里返回；统一识别，避免 OneBot 外层仍报 retcode=0。
+function actionFailureMessage(data) {
+    const d = asRecord(data);
+    if (!d)
+        return null;
+    const response = asRecord(d.response);
+    const meta = asRecord(d.meta) || asRecord(response?.meta);
+    const payload = asRecord(d.payload) || asRecord(response?.payload);
+    if (d.timeout === true || response?.timeout === true) {
+        return 'QQ kernel RPC timeout';
+    }
+    if (meta?.promiseStatue === 'fail') {
+        return errorText(payload) || 'QQ kernel call failed';
+    }
+    if (payload) {
+        if (typeof payload.result === 'number' && payload.result !== 0) {
+            return `QQ kernel result=${payload.result}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+        }
+        if (typeof payload.errCode === 'number' && payload.errCode !== 0) {
+            return `QQ kernel errCode=${payload.errCode}${payload.errMsg ? `:${errorText(payload.errMsg)}` : ''}`;
+        }
+    }
+    if (d.ok === false) {
+        return errorText(d.error || d.message || d.errMsg) || 'action returned ok=false';
+    }
+    if (d.status === 'failed') {
+        return errorText(d.message || d.error) || 'action returned failed';
+    }
+    return null;
 }
 function acceptKey(key) {
     return crypto.createHash('sha1').update(key + MAGIC).digest('base64');
@@ -139,6 +185,8 @@ class OneBotServer {
     hideMainWindow = false;
     hideTray = false;
     headless = false;
+    // 自定义内容节点的合并转发中转账号（QQ号或 uid）：中间记录会先发到该私聊再撤回，避免污染目标会话
+    forwardRelay = '';
     constructor(opts = {}) {
         this.port = opts.port || 8899;
         this.token = opts.token || '';
@@ -177,10 +225,13 @@ class OneBotServer {
         if (event.meta_event_type !== 'heartbeat')
             log('broadcast ' + text.slice(0, 200));
     }
-    reply(ws, echo, data, status = 'ok', retcode = 0) {
+    reply(ws, echo, data, status = 'ok', retcode = 0, message = '') {
         const masked = ws === this.reverse; // 反向 WS：客户端→服务端帧必须掩码
         try {
-            ws.write(encodeText(JSON.stringify({ status, retcode, data, echo }), masked));
+            const envelope = { status, retcode, data, echo };
+            if (message)
+                envelope.message = message;
+            ws.write(encodeText(JSON.stringify(envelope), masked));
         }
         catch {
             /* ignore */
@@ -190,15 +241,19 @@ class OneBotServer {
         const { action, params = {}, echo } = payload;
         const h = this.actions.get(action);
         if (!h) {
-            return this.reply(ws, echo, { message: 'unknown action' }, 'failed', 1404);
+            return this.reply(ws, echo, null, 'failed', 1404, 'unknown action');
         }
         try {
             const data = await h(params);
-            this.reply(ws, echo, data);
+            const failure = actionFailureMessage(data);
+            if (failure)
+                this.reply(ws, echo, data, 'failed', 1200, failure);
+            else
+                this.reply(ws, echo, data);
         }
         catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
-            this.reply(ws, echo, { message: msg }, 'failed', 1200);
+            this.reply(ws, echo, null, 'failed', 1200, msg);
         }
     }
     scheduleReconnect() {
@@ -351,20 +406,26 @@ class OneBotServer {
                     const params = (p.params || {});
                     const h = this.actions.get(action);
                     if (!h) {
-                        return res.end(JSON.stringify({ status: 'failed', retcode: 1404, data: { message: 'unknown action' }, echo: p.echo }));
+                        return res.end(JSON.stringify({ status: 'failed', retcode: 1404, message: 'unknown action', data: null, echo: p.echo }));
                     }
                     try {
                         const data = await h(params);
-                        res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+                        const failure = actionFailureMessage(data);
+                        if (failure) {
+                            res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: failure, data, echo: p.echo }));
+                        }
+                        else {
+                            res.end(JSON.stringify({ status: 'ok', retcode: 0, data, echo: p.echo }));
+                        }
                     }
                     catch (e) {
                         const msg = e instanceof Error ? e.message : String(e);
-                        res.end(JSON.stringify({ status: 'failed', retcode: 1200, data: { message: msg }, echo: p.echo }));
+                        res.end(JSON.stringify({ status: 'failed', retcode: 1200, message: msg, data: null, echo: p.echo }));
                     }
                 });
                 return;
             }
-            res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'luminabot-selfmade', port: this.port } }));
+            res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { name: 'nebulacore-selfmade', port: this.port } }));
         });
         server.on('upgrade', (req, socket) => {
             const key = req.headers['sec-websocket-key'];
@@ -489,6 +550,8 @@ class OneBotServer {
             this.hideTray = !!cfg.hideTray;
         if (cfg.headless !== undefined)
             this.headless = !!cfg.headless;
+        if (cfg.forwardRelay !== undefined)
+            this.forwardRelay = String(cfg.forwardRelay || '').trim();
         // 未传反向字段时保留当前连接
         if (cfg.reverseEnabled !== undefined || cfg.reverseWsUrl !== undefined) {
             let url;
@@ -526,6 +589,7 @@ class OneBotServer {
             hideMainWindow: this.hideMainWindow,
             hideTray: this.hideTray,
             headless: this.headless,
+            forwardRelay: this.forwardRelay,
             clients: this.clients.size,
             port: this.port,
         };

@@ -13,6 +13,7 @@ const EMPTY_CONFIG: NodeConfig = {
   reverseWsUrl: 'ws://127.0.0.1:6199/ws',
   token: '',
   heartbeatMs: 10000,
+  forwardRelay: '',
 }
 
 function statusOf(n: NodeInfo) {
@@ -254,6 +255,15 @@ export default function Nodes() {
                     />
                   </FieldRow>
                 </div>
+
+                <FieldRow label="合并转发中转账号" hint="QQ 号或 uid，可留空">
+                  <input
+                    className="field mono field-full"
+                    value={form.forwardRelay || ''}
+                    placeholder="如 1628979913：自定义内容节点先发到该私聊再撤回，避免污染目标会话"
+                    onChange={(e) => setForm({ ...form, forwardRelay: e.target.value.trim() })}
+                  />
+                </FieldRow>
 
                 <div className="field-row">
                   <mdui-button variant="filled" onClick={persist} disabled={saving || !canEdit} style={{ height: 32, padding: '0 16px' }}>

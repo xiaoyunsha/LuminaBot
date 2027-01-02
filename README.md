@@ -1,8 +1,8 @@
-# LuminaBot
+# NebulaCore
 
 Windows 平台 QQ NT **附加注入式** OneBot v11 桥接工具。
 
-当前版本：`0.0.1-beta`（测试版，功能与稳定性仍在完善）
+当前版本：`0.0.2-beta`（测试版，功能与稳定性仍在完善）
 
 > ⚠️ 本项目仅供个人学习、研究与自用自动化。请遵守腾讯 QQ 用户协议及当地法律法规，因使用本项目产生的任何后果由使用者自行承担。
 
@@ -11,17 +11,17 @@ Windows 平台 QQ NT **附加注入式** OneBot v11 桥接工具。
 - **附加注入**：QQ 正常启动并登录后再注入，不改动 QQ 安装目录内的任何文件
 - **两种注入入口**：命令行 `start.bat` 一键注入，或在 WebUI「注入」页选择 QQ 进程后注入
 - **OneBot v11**：HTTP 接口 + 正向 / 反向 WebSocket
-- **WebUI 控制台**：Material You 风格，支持进程枚举、注入 / 卸载、日志查看、节点配置
-- **多种登录方式**：扫码、本机凭证快捷登录、账号密码
+- **WebUI 控制台**：Material You 风格，支持进程枚举、注入 / 重载、日志查看、节点配置和接口调试
+- **无头登录**：无头模式启动后直接展示扫码二维码；快捷登录与账号密码入口在测试版中暂时隐藏
 - **有头 / 无头模式**：可隐藏 QQ 窗口，桥接收发不受影响
-- **内置指令**：`#LB`（查看运行状态，`#QP` 为兼容别名）
+- **内置指令**：`#NC`（查看运行状态）
 
-- `源码/` 用于二次开发与自行编译，不包含编译产物与依赖目录
-- `软件包/` 中的 `LuminaBot-0.0.1-beta/` 为免编译运行目录；Release 附件中的 zip 额外内置 `node.exe`，无需自行安装 Node
+- `源码/` 用于二次开发与自行编译，不包含 `node_modules` 依赖目录
+- `软件包/` 中的 `LuminaBot-0.0.2-beta/` 为免编译运行目录；Release 附件中的 zip 额外内置 `node.exe`，无需自行安装 Node
 
 ## 快速开始（直接使用）
 
-1. 从 [Releases](../../releases) 下载 `LuminaBot-0.0.1-beta-win-x64.zip` 并解压（保持目录结构不变）
+1. 从 [Releases](../../releases) 下载 `LuminaBot-0.0.2-beta-win-x64.zip` 并解压（保持目录结构不变）
 2. 启动 QQ 并完成登录，保持运行
 3. 选择一种方式注入（两种方式等效，任选其一）：
    - **命令行**：双击 `start.bat`，按提示选择要注入的 QQ 账号
@@ -57,7 +57,7 @@ npm install
 npm run build
 ```
 
-构建完成后，把 `out\`、`dist\`、`webui\server\server.js`、`webui\app\dist\`、`start.bat`、`webui.bat` 按 `软件包/LuminaBot-0.0.1-beta/` 的目录结构摆放即可运行。
+构建完成后，把 `out\`、`dist\`、`webui\server\server.js`、`webui\app\dist\`、`start.bat`、`webui.bat` 按 `软件包/LuminaBot-0.0.2-beta/` 的目录结构摆放即可运行。
 
 ## 端口与接口
 
@@ -73,8 +73,7 @@ npm run build
 
 | 指令 | 说明 |
 |---|---|
-| `#LB` | 回复当前运行状态（系统、内存、运行时间） |
-| `#QP` | `#LB` 的兼容别名 |
+| `#NC` | 回复当前运行状态（系统、内存、运行时间） |
 
 ## 已知限制
 
@@ -108,8 +107,7 @@ npm run build
 
 小云鲨交流群-罗小黑聚集地 · 群号 `1092075510`
 
-点击链接加入群聊：【小云鲨交流群-罗小黑聚集地】：
-<https://qun.qq.com/universal-share/share?ac=1&authKey=eXcNSXIsMR%2BRXc1KjBVvGLz5m7hyIMhJZUgcjfspqFDXhaE6oFGlIyBcocTfKslp&busi_data=eyJncm91cENvZGUiOiIxMDkyMDc1NTEwIiwidG9rZW4iOiJsQlRFdys0aGJxbjdzblE1ZEluUFgyV0dSVHQ3YjFnVnZDSTVsbmJrdzJ6bklReWVsU1FaL3c5R05LV2FaUFZDIiwidWluIjoiMTYyODk3OTkxMyJ9&data=ovZ5yCYhlp6qbdX0rHJDverUCCB7iPis6RbV5rVL3F9XAH72WjiFp10FFbE-aM3RwwoHPsjYJCVzSxpfWhKbvQ&svctype=4&tempid=h5_group_info>
+点击链接加入群聊：<https://qm.qq.com/q/i1KPWVRcL6>
 
 ## 许可证
 
