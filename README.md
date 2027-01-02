@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/nebula-core-banner.webp" alt="NebulaCore" width="100%">
+</p>
+
 # NebulaCore
 
 Windows 平台 QQ NT **附加注入式** OneBot v11 桥接工具。
